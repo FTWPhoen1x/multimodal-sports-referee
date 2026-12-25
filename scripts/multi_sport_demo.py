@@ -50,15 +50,17 @@ def main():
     desc = apex_i + int(0.55 * (len(tt) - apex_i))
     hoop = (xs[desc], ys[desc])
     show("篮球 · 投篮进球", "basketball",
-         KinematicsFacts(tracks=[Track("ball", t=tt, x=xs, y=ys)]), hoop_x=hoop[0], hoop_y=hoop[1])
+         KinematicsFacts(tracks=[Track("ball", t=tt, x=xs, y=ys)]),
+         hoop_x=hoop[0], hoop_y=hoop[1], ground_y=0.0)
     tt3, xs3, ys3 = _parabola(20.0, 3.0, -9.81, 2.0, 10.0, 1.013)   # 落点 x≈30.3 > 28 界外
     show("篮球 · 球出界", "basketball",
-         KinematicsFacts(tracks=[Track("ball", t=tt3, x=xs3, y=ys3)]), hoop_x=hoop[0], hoop_y=hoop[1])
+         KinematicsFacts(tracks=[Track("ball", t=tt3, x=xs3, y=ys3)]),
+         hoop_x=hoop[0], hoop_y=hoop[1], ground_y=0.0)
 
     # ── 羽毛球：界外扣杀 + 落点预判 ──────────────────────────
     tt2, xs2, ys2 = _parabola(8.0, 4.0, -9.81, 2.0, 5.0, 1.164)     # 落点 x≈14.3 > 13.4 界外
     show("羽毛球 · 扣杀界外 + 落点预判", "badminton",
-         KinematicsFacts(tracks=[Track("ball", t=tt2, x=xs2, y=ys2)]))
+         KinematicsFacts(tracks=[Track("ball", t=tt2, x=xs2, y=ys2)]), ground_y=0.0)
 
     # ── 网球：界内 / 界外 ────────────────────────────────────
     show("网球 · 界内", "tennis", KinematicsFacts(tracks=[Track("ball", x=[12.0], y=[4.0])]))
