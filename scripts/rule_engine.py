@@ -522,10 +522,13 @@ class GenericBallRuleEngine(RuleEngine):
         ys = [y for _, y in samples]
         y_span = max(ys) - min(ys)
         contact_tol = max(0.05, 0.02 * y_span)
-        peak_pos = max(range(len(ys)), key=lambda i: ys[i])
-        # 只在最高点之后寻找首次触地，避免把起跳前的地面起点误判为落点。
-        for pos in range(peak_pos, len(samples)):
-            if ys[pos] <= ground_y + contact_tol:
+        airborne_seen = False
+        # 先确认轨迹曾高于地面容差，再找首次回到容差内的样本；触地后立即反弹时，
+        # 后续反弹高点可能高于初始起跳点，不能只扫描全局最高点之后的下降段。
+        for pos, y_value in enumerate(ys):
+            if y_value > ground_y + contact_tol:
+                airborne_seen = True
+            elif airborne_seen and y_value <= ground_y + contact_tol:
                 return samples[pos][0]
         return None
 
@@ -571,22 +574,21 @@ class GenericBallRuleEngine(RuleEngine):
 
         land = kinematics.predict_landing(fit, ground_y)
         reasons: list[str] = []
+        if fit.r2 < 0.90:
+            reasons.append(f"flight_r2_{fit.r2:.3f}_below_0.90")
         if contact is not None:
             sample_dt = sum(
                 float(tr.t[i + 1]) - float(tr.t[i]) for i in range(fit_end - 1)
                 if isfinite(float(tr.t[i + 1])) and isfinite(float(tr.t[i]))
             ) / max(1, fit_end - 1)
             time_tol = max(0.05, 2.0 * sample_dt)
-            if fit.r2 < 0.90:
-                reasons.append(f"flight_r2_{fit.r2:.3f}_below_0.90")
             if land is not None and land[0] > contact["t"] + time_tol:
                 reasons.append("predicted_landing_after_first_contact")
         if reasons:
             landing_status = "low_confidence"
         return fit, land, ground_y, landing_status, contact, reasons
 
-    @classmethod
-    def _landing_boundary_point(cls, ball: Track, verdicts: list[Verdict]):
+    def _landing_boundary_point(self, ball: Track, verdicts: list[Verdict]):
         """返回应参与界内外判定的落点；空中未确认或无落地根时返回 (None, None, status)。"""
         landing = next((v for v in verdicts if v.code == "landing"), None)
         if landing is not None:
@@ -612,14 +614,15 @@ class GenericBallRuleEngine(RuleEngine):
             if status == "airborne_unconfirmed":
                 return None, None, status
 
-        # 拟合样本不足等情况下，若末段确实是触地后的稳定滚动/静止帧，也不要使用
-        # 滚动后的最后一个 x；回溯到首次触地位置。
-        settled_y = cls._settled_ground_y(ball)
-        if settled_y is not None:
-            contact = cls._contact_point(
-                ball, cls._first_contact_index(ball, settled_y))
+        # 拟合样本不足等情况下，显式地面或稳定滚动尾段仍可用于识别首次触地；
+        # 不要把触地后的反弹/滚动末帧当作落点。
+        ground_y, _ = self._resolved_ground_y(ball)
+        if ground_y is not None:
+            contact = self._contact_point(
+                ball, self._first_contact_index(ball, ground_y))
             if contact is not None:
                 return contact["x"], contact["y"], "first_contact_observed"
+            return None, None, "ground_available_without_first_contact"
 
         if ball.x and ball.y and isfinite(float(ball.x[-1])) and isfinite(float(ball.y[-1])):
             return float(ball.x[-1]), float(ball.y[-1]), "last_observed_frame"
@@ -714,7 +717,7 @@ class BasketballRuleEngine(GenericBallRuleEngine):
         bx, by, landing_source = self._landing_boundary_point(ball, out)
         if bx is None or by is None:
             out.append(Verdict(code="in_out_unavailable", level="warning", subject="球",
-                               message="球尚未形成可确认落点，且地面未标定；无法判定界内外。",
+                               message="球尚未形成可靠落点或落点可信度不足；无法判定界内外。",
                                evidence={"reason": landing_source, "x": None, "y": None}))
             return out
         inside, margin = court_in_out(bx, by, court)
@@ -752,7 +755,7 @@ class BadmintonRuleEngine(GenericBallRuleEngine):
         bx, by, landing_source = self._landing_boundary_point(ball, out)
         if bx is None or by is None:
             out.append(Verdict(code="in_out_unavailable", level="warning", subject="球",
-                               message="球尚未形成可确认落点，且地面未标定；无法判定界内外。",
+                               message="球尚未形成可靠落点或落点可信度不足；无法判定界内外。",
                                evidence={"reason": landing_source, "x": None, "y": None,
                                          "in": None}))
             return out
@@ -1045,6 +1048,35 @@ def _self_check() -> int:
             != "first_contact_low_confidence"
             or abs(low_out.evidence.get("x", 0.0) - low_conf_x[-1]) > 1e-9):
         fails.append(f"R2 低置信时应回退首次触地位置：{low_out and low_out.evidence}")
+
+    # R3-01：即使没有识别到首触地样本，低 R² 也必须触发低置信降级，不能给出确定性 OUT。
+    noisy_t = [i * 0.1 for i in range(8)]
+    noisy_x = [5.0 + 8.5 * t for t in noisy_t]
+    noisy_y = [2.0, 1.85, 1.95, 1.55, 1.72, 1.25, 1.38, 0.95]
+    noisy_results = get_engine("badminton", ground_y=0.0).evaluate(
+        KinematicsFacts(tracks=[Track("ball", t=noisy_t, x=noisy_x, y=noisy_y)]))
+    noisy_land = next((v for v in noisy_results if v.code == "landing"), None)
+    noisy_unavailable = next(
+        (v for v in noisy_results if v.code == "in_out_unavailable"), None)
+    if (noisy_land is None
+            or noisy_land.evidence.get("landing_status") != "low_confidence"
+            or not any(reason.startswith("flight_r2_")
+                       for reason in noisy_land.evidence.get("confidence_reasons", []))
+            or any(v.code == "in_out" for v in noisy_results)
+            or noisy_unavailable is None):
+        fails.append(f"R3 无首触地证据的低 R² 轨迹应降级：{noisy_results}")
+
+    # R3-01：少于 5 个采样点且触地后立即反弹时，显式地面仍应支持回溯首触地。
+    short_t = [0.0, 0.1, 0.2, 0.3]
+    short_x = [12.9, 13.0, 13.5, 14.0]
+    short_y = [0.2, 0.0, 0.25, 0.45]
+    short_results = get_engine("badminton", ground_y=0.0).evaluate(
+        KinematicsFacts(tracks=[Track("ball", t=short_t, x=short_x, y=short_y)]))
+    short_out = next((v for v in short_results if v.code == "in_out"), None)
+    if (short_out is None or short_out.evidence.get("in") is not True
+            or abs(short_out.evidence.get("x", 0.0) - short_x[1]) > 1e-9
+            or short_out.evidence.get("landing_source") != "first_contact_observed"):
+        fails.append(f"R3 短轨迹立即反弹时应使用首次触地位置：{short_out and short_out.evidence}")
 
     if fails:
         print("规则引擎自检失败：")
