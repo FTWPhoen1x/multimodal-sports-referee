@@ -136,6 +136,25 @@ def predict_landing(fit: ProjectileFit, y_ground: float):
     return (fit.t0 + tau, fit.x0 + fit.vx * tau)
 
 
+def resolve_video_fps(metadata_fps: float | None, override_fps: float | None = None,
+                      fallback_fps: float = 60.0) -> tuple[float, float, bool]:
+    """统一合成、时间戳和写出视频使用的帧率。
+
+    返回 (实际使用帧率, 视频元数据帧率, 显式帧率是否与元数据明显不一致)。
+    未显式指定且元数据不可用时退回 fallback_fps。
+    """
+    metadata = float(metadata_fps) if metadata_fps is not None and math.isfinite(
+        float(metadata_fps)) and float(metadata_fps) > 0 else 0.0
+    if override_fps is not None and math.isfinite(float(override_fps)) and float(override_fps) > 0:
+        override = float(override_fps)
+        tolerance = max(0.05, 0.01 * max(metadata, override))
+        mismatch = metadata > 0 and abs(override - metadata) > tolerance
+        return override, metadata, mismatch
+    if metadata > 0:
+        return metadata, metadata, False
+    return fallback_fps, 0.0, False
+
+
 def peak_speed(fit: ProjectileFit, t_end: float | None = None) -> float:
     """区间内的最大瞬时速度。
 
@@ -185,6 +204,17 @@ def _self_check() -> int:
     land2 = predict_landing(fit2, 0.0)
     if land2 is None or abs(land2[1] - (1.0 + vx0 * tau_true)) > 0.2:
         fails.append(f"带噪落点偏差过大：{land2}")
+
+    # 帧率选择：已有视频优先使用元数据；显式参数只在明显不一致时告警，缺省退回 60 fps。
+    fps, meta_fps, mismatch = resolve_video_fps(30.0, 60.0)
+    if fps != 60.0 or meta_fps != 30.0 or not mismatch:
+        fails.append(f"显式帧率不一致检测异常：{fps}, {meta_fps}, {mismatch}")
+    fps, _, mismatch = resolve_video_fps(30.0, None)
+    if fps != 30.0 or mismatch:
+        fails.append(f"元数据帧率选择异常：{fps}, {mismatch}")
+    fps, _, mismatch = resolve_video_fps(None, None)
+    if fps != 60.0 or mismatch:
+        fails.append(f"缺省帧率回退异常：{fps}, {mismatch}")
 
     if fails:
         print("运动学自检失败：")
