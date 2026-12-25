@@ -246,10 +246,9 @@ class TrackRuleEngine(RuleEngine):
 class FootballRuleEngine(RuleEngine):
     """足球：半自动越位（SAOT）——动态越位线 + 越位预警。
 
-    规则（简化）：在球被传出的瞬间，进攻球员若越过「倒数第二名防守队员」所在的线
-    （动态越位线）且身处对方半场，即疑似越位。本引擎只负责这条几何判定，
-    射门球速 / 落点预测复用 generic 模式的运动学实现，不在此处重复。
-    **只预警、不判罚**：越位判定的生效帧需要 VAR / 裁判在高帧率下复核。
+    调用方将轨迹截到队友触球帧。进攻球员须在对方半场，且比球和倒数第二名
+    对手都更靠近对方球门线，才提示越位位置。无球坐标时保留防守线参考预警。
+    是否参与实际比赛由裁判复核。进球和出界单独使用球的二维轨迹。
     """
 
     MODE = "football"
@@ -258,7 +257,7 @@ class FootballRuleEngine(RuleEngine):
     def declare_params(self) -> list[RuleParam]:
         return [RuleParam("attack_direction", float, 1.0, "进攻方向：+1 表示向 +x 攻，-1 表示向 -x 攻"),
                 RuleParam("half_x", float, None, "中线 x（米）；不给则取全体球员 x 的中位数"),
-                RuleParam("offside_line_x", float, None, "强制指定越位线 x（米）；不给则由防守方位置计算"),
+                RuleParam("offside_line_x", float, None, "强制指定最终越位线 x（米）；默认根据防守方与球的位置计算"),
                 RuleParam("pitch_x1", float, 105.0, "场地长（米），用于出界判定"),
                 RuleParam("pitch_y1", float, 68.0, "场地宽（米），用于出界判定"),
                 RuleParam("goal_x", float, 105.0, "球门线 x（米），用于进球判定"),
@@ -267,22 +266,33 @@ class FootballRuleEngine(RuleEngine):
 
     def evaluate(self, facts: KinematicsFacts) -> list[Verdict]:
         ball = next((tr for tr in facts.tracks if "ball" in tr.subject.lower()), None)
-        out = self._evaluate_offside(facts)
+        out = self._evaluate_offside(facts, ball)
         if ball is not None and ball.x and len(ball.x) == len(ball.y):
             out.extend(self._evaluate_ball(ball))
         return out
 
-    def _evaluate_offside(self, facts: KinematicsFacts) -> list[Verdict]:
+    def _evaluate_offside(self, facts: KinematicsFacts, ball: Track | None) -> list[Verdict]:
         out: list[Verdict] = []
         att = [tr for tr in facts.tracks if tr.subject.lower().startswith(("att", "atk"))
                and tr.x and isfinite(tr.x[-1])]
         deff = [tr for tr in facts.tracks if tr.subject.lower().startswith("def")
                 and tr.x and isfinite(tr.x[-1])]
-        if not att or not deff:
-            out.append(Verdict(code="offside_unavailable", level="info", subject="全场",
-                               message="缺进攻方或防守方轨迹，无法判定越位。",
-                               evidence={"attackers": len(att), "defenders": len(deff)}))
-            return out
+        forced = self.params.get("offside_line_x")
+        counts = {"attackers": len(att), "defenders": len(deff)}
+        if not att or len(deff) < (2 if forced is None else 1):
+            return [Verdict(code="offside_unavailable", level="info", subject="全场",
+                            message="有效球员轨迹不足，无法判定越位位置。", evidence=counts)]
+
+        # 未带时间戳的输入沿用末帧快照约定。已知不同帧的坐标不可比较。
+        times = {tr.t[-1] for tr in att + deff if tr.t}
+        ball_x = None
+        if forced is None and ball is not None and ball.x and isfinite(ball.x[-1]):
+            ball_x = float(ball.x[-1])
+            if ball.t:
+                times.add(ball.t[-1])
+        if len(times) > 1 or any(not isfinite(t) for t in times):
+            return [Verdict(code="offside_unavailable", level="info", subject="全场",
+                            message="轨迹末帧时刻不一致，无法判定越位位置。", evidence=counts)]
 
         direction = 1.0 if float(self.params.get("attack_direction", 1.0)) >= 0 else -1.0
 
@@ -296,16 +306,24 @@ class FootballRuleEngine(RuleEngine):
             half = allx[len(allx) // 2]
         half = float(half)
 
-        # 动态越位线 = 倒数第二名防守队员（离本方球门第二近）的 x
-        forced = self.params.get("offside_line_x")
+        # 取沿进攻方向更靠前的位置。只在输出证据时舍入，平齐不预警。
         if forced is not None:
             line = float(forced)
+            basis = "手动指定"
         else:
             defxs = sorted((last_x(tr) for tr in deff), reverse=(direction > 0))
-            line = float(defxs[1]) if len(defxs) >= 2 else float(defxs[0])
+            line = defxs[1]
+            if ball_x is None:
+                basis = "缺少球位，仅参考倒数第二名防守队员"
+            elif (ball_x - line) * direction > 0:
+                line = ball_x
+                basis = "球的位置"
+            else:
+                basis = "倒数第二名防守队员"
         out.append(Verdict(code="offside_line", level="info", subject="越位线",
-                           message=f"动态越位线 x = {line:.2f} m（倒数第二名防守队员，共 {len(deff)} 名防守）。",
+                           message=f"动态越位线 x = {line:.2f} m（{basis}）。",
                            evidence={"offside_line_x": round(line, 3), "defenders": len(deff),
+                                     "ball_x": round(ball_x, 3) if ball_x is not None else None,
                                      "attack_direction": direction, "half_x": round(half, 3)}))
 
         for tr in att:
@@ -315,13 +333,13 @@ class FootballRuleEngine(RuleEngine):
             if beyond and in_half:
                 margin = abs(ax - line)
                 out.append(Verdict(code="offside", level="warning", subject=tr.subject,
-                                   message=(f"疑似越位：位于动态越位线之后 {margin:.2f} m"
+                                   message=(f"疑似处于越位位置：超出参考线 {margin:.2f} m"
                                             f"（越位线 {line:.2f} m）。需 VAR / 裁判最终复核。"),
                                    evidence={"x": round(ax, 3), "offside_line_x": round(line, 3),
                                              "margin_m": round(margin, 3), "in_opponent_half": True}))
             else:
                 out.append(Verdict(code="offside", level="info", subject=tr.subject,
-                                   message="未越位（在越位线内侧或本方半场）。",
+                                   message="未触发越位位置预警（未超出越位线或在本方半场）。",
                                    evidence={"x": round(ax, 3), "offside_line_x": round(line, 3),
                                              "in_opponent_half": bool(in_half)}))
 
@@ -592,6 +610,37 @@ def _self_check() -> int:
         fails.append(f"football 越位线异常：{[v.evidence for v in fline]}")
     if any(v.authority != "advisory" for v in fv):
         fails.append("football 判定 authority 必须恒为 advisory")
+    # 向右攻与向左攻互为镜像；越位线、预警和超出距离须使用同一条线。
+    for direction in (1, -1):
+        def pos(x: float) -> float:
+            return x if direction == 1 else 105.0 - x
+
+        players = [Track("att:A", x=[pos(95)]), Track("def:D1", x=[pos(100)]),
+                   Track("def:D2", x=[pos(90)])]
+        football = get_engine("football", attack_direction=direction, half_x=52.5)
+        for bx, line, margin in [(97, 97, None), (95, 95, None), (92, 92, 3), (80, 90, 5)]:
+            ball = Track("ball", x=[pos(70), pos(bx)])  # 只有 x 也能判断越位位置
+            checks = football.evaluate(KinematicsFacts(tracks=players + [ball]))
+            if [(v.code, v.level) for v in checks] != [
+                    ("offside_line", "info"), ("offside", "warning" if margin else "info")]:
+                fails.append(f"football 进攻方向 {direction}、球 x={pos(bx)} 时预警异常：{checks}")
+            elif (any(v.evidence["offside_line_x"] != pos(line) for v in checks)
+                  or checks[1].evidence.get("margin_m") != margin):
+                fails.append(f"football 越位线或超出距离异常：{checks}")
+
+    # 不将不同帧的球和球员拼成一次传球，球轨迹仍可独立触发进球提示。
+    stale = [Track("att:A", t=[1], x=[95]), Track("def:D1", t=[1], x=[100]),
+             Track("def:D2", t=[1], x=[90]), Track("ball", t=[2], x=[106], y=[34])]
+    if [v.code for v in get_engine("football").evaluate(KinematicsFacts(stale))] != [
+            "offside_unavailable", "goal"]:
+        fails.append("football 跨帧数据不得用于越位比较，也不能丢弃进球提示")
+    single_def = KinematicsFacts([Track("att:A", x=[98]), Track("def:D1", x=[100]),
+                                  Track("ball", x=[97])])
+    if get_engine("football").evaluate(single_def)[0].code != "offside_unavailable":
+        fails.append("football 不能用唯一防守队员代替倒数第二名")
+    manual = get_engine("football", half_x=52.5, offside_line_x=99).evaluate(single_def)
+    if manual[0].evidence.get("offside_line_x") != 99 or manual[1].level != "info":
+        fails.append("football 手动指定的最终越位线应优先")
 
     # tennis 已实现：界内 / 界外
     tin = get_engine("tennis").evaluate(KinematicsFacts(tracks=[Track("ball", x=[12.0], y=[4.0])]))
