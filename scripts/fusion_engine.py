@@ -8,7 +8,7 @@
 优先级严格按 SKILL.md「多模态数据融合」一节：
   圈数、名次、成绩  ← 硬件 timestamp / lap（物理过线事件，毫秒级）
   实时速度          ← 视觉（硬件只有过线点，圈内没有速度曲线）
-  差距 GAP / INT    ← 硬件同一圈的累计用时相减（比按速度折算准得多）
+  差距 GAP / INT    ← 同圈累计用时相减，缺失时统一用基站过线时间戳相减
   预测完赛          ← 硬件已跑圈时外推
   缺失时            ← 列「—」，不插值、不推测
 
@@ -94,6 +94,8 @@ def load_hardware(path: Path, session: str | None) -> tuple[list[HwRecord], dict
             source=str(r.get("source", "")),
         ))
 
+    if not recs:
+        raise SystemExit(f"{path} 没有可用的硬件记录")
     sessions = sorted({r.session for r in recs})
     chosen = session or sessions[-1]
     if session and session not in sessions:
@@ -109,6 +111,9 @@ def build_hw_index(recs: list[HwRecord]) -> tuple[dict[str, dict[int, HwRecord]]
     notes: list[str] = []
     idx: dict[str, dict[int, HwRecord]] = {}
     for r in sorted(recs, key=lambda x: x.timestamp):
+        if r.lap < 1:
+            notes.append(f"out_of_race:{r.runner_id}")
+            continue
         per = idx.setdefault(r.runner_id, {})
         if r.lap in per:
             notes.append(f"duplicate:{r.runner_id}_lap{r.lap}")
@@ -116,18 +121,28 @@ def build_hw_index(recs: list[HwRecord]) -> tuple[dict[str, dict[int, HwRecord]]
         per[r.lap] = r
     # 圈号连续性
     for rid, per in idx.items():
-        laps = sorted(per)
-        if laps != list(range(1, laps[-1] + 1)):
+        if len(per) != max(per):
             notes.append(f"lap_gap:{rid}")
     return idx, notes
 
 
-def hw_elapsed_ms(per: dict[int, HwRecord]) -> dict[int, int]:
-    """lap -> 累计用时(ms)。优先 race_elapsed_ms，退化为 timestamp 相对首条。"""
-    if all(r.race_elapsed_ms is not None for r in per.values()):
-        return {lap: int(per[lap].race_elapsed_ms) for lap in per}
-    base = min(r.timestamp for r in per.values())
-    return {lap: per[lap].timestamp - base for lap in per}
+def lap_times_s(per: dict[int, HwRecord]) -> dict[int, float]:
+    """首圈需要发令后的累计用时，之后只比较相邻两次过线。"""
+    times = {}
+    for lap, rec in per.items():
+        if lap == 1:
+            ms = rec.race_elapsed_ms
+        elif lap - 1 in per:
+            prev = per[lap - 1]
+            if rec.race_elapsed_ms is not None and prev.race_elapsed_ms is not None:
+                ms = rec.race_elapsed_ms - prev.race_elapsed_ms
+            else:
+                ms = rec.timestamp - prev.timestamp
+        else:
+            continue
+        if ms is not None and ms > 0:
+            times[lap] = ms / 1000.0
+    return times
 
 
 # --------------------------------------------------------------------------- #
@@ -279,27 +294,21 @@ def fuse(hw_idx: dict[str, dict[int, HwRecord]],
     notes: list[str] = []
     rows: list[Row] = []
 
-    # 每个硬件选手的圈时
-    elapsed: dict[str, dict[int, int]] = {}
-    for rid, per in hw_idx.items():
-        elapsed[rid] = hw_elapsed_ms(per)
-
-    # 全场已达到的最大圈数（领先者）
-    lead_lap = max((max(e) for e in elapsed.values()), default=0)
-
+    # 先限定赛程，防止赛后过线改变名次、差距和最快圈。
+    latest: dict[str, HwRecord] = {}
     for rid in sorted(hw_idx):
-        per = hw_idx[rid]
-        e = elapsed[rid]
-        laps_done = max(e)
-        laps = sorted(e)
-
-        # 圈时：第 1 圈 = 完成第 1 圈的累计用时；之后为相邻差
-        lap_times: dict[int, float] = {}
-        for lap in laps:
-            prev = e.get(lap - 1, 0)
-            lap_times[lap] = (e[lap] - prev) / 1000.0
-        last_lap = lap_times[laps_done]
-        best_lap = min(lap_times.values())
+        per = {lap: rec for lap, rec in hw_idx[rid].items() if 1 <= lap <= total_laps}
+        if len(per) != len(hw_idx[rid]):
+            notes.append(f"out_of_race:{rid}")
+        if not per:
+            continue
+        laps_done = max(per)
+        latest[rid] = per[laps_done]
+        if any(rec.race_elapsed_ms is None for rec in per.values()):
+            notes.append(f"missing_elapsed:{rid}")
+        lap_times = lap_times_s(per)
+        last_lap = lap_times.get(laps_done)
+        best_lap = min(lap_times.values(), default=None)
 
         # 视觉侧
         aid = id_map.get(rid)
@@ -333,34 +342,33 @@ def fuse(hw_idx: dict[str, dict[int, HwRecord]],
             quality.append("lap_mismatch")
             notes.append(f"lap_mismatch:{rid}_hw{laps_done}_vis{laps_vision}")
 
-        # 预测完赛：已跑圈时 × 平均圈速外推
-        avg = e[laps_done] / 1000.0 / laps_done
-        if laps_done >= total_laps:
-            proj = e[laps_done] / 1000.0
-            finish = proj
-        else:
-            proj = e[laps_done] / 1000.0 + avg * (total_laps - laps_done)
-            finish = None
+        # 没有发令后的累计用时，仍可按过线时刻排名，但不能给出成绩或预测。
+        elapsed_ms = latest[rid].race_elapsed_ms
+        finish = proj = None
+        if elapsed_ms is not None:
+            if laps_done == total_laps:
+                finish = elapsed_ms / 1000.0
+            else:
+                proj = elapsed_ms / 1000.0 / laps_done * total_laps
 
         rows.append(Row(
             runner_id=rid, aid=aid, laps=laps_done, laps_vision=laps_vision,
             gap_s=None, gap_est=False, int_s=None, int_est=False,
             last_lap_s=last_lap, best_lap_s=best_lap,
-            speed_mps=speed, proj_finish_s=proj if laps_done < total_laps else None,
+            speed_mps=speed, proj_finish_s=proj,
             finish_s=finish, source="H+V" if speed is not None else "H",
             quality=quality,
             tl_state=tl_state, tl_frames=tl_frames, tl_total=tl_total,
             tl_max_in_m=tl_max_in,
         ))
 
-    # 排名：已完成的按成绩；未完成的排在后面，按圈数降序、累计用时升序
-    def sort_key(r: Row):
-        if r.finish_s is not None:
-            return (0, r.finish_s, 0.0)
-        e = elapsed[r.runner_id]
-        return (1, -r.laps, e[r.laps] if r.laps in e else 0)
-
-    rows.sort(key=sort_key)
+    # 同圈排名、GAP 和 INT 必须共用一个时钟。若有人缺累计用时，该圈统一比较基站时间戳。
+    use_timestamp = {rec.lap for rec in latest.values() if rec.race_elapsed_ms is None}
+    crossing_ms = {}
+    for rid, rec in latest.items():
+        elapsed = rec.race_elapsed_ms
+        crossing_ms[rid] = rec.timestamp if elapsed is None or rec.lap in use_timestamp else elapsed
+    rows.sort(key=lambda r: (-r.laps, crossing_ms[r.runner_id]))
 
     # 「刷紫」（Fastest Lap）：全场最快圈在所有已记录的圈时里取最小。
     # 口径与 F1 一致：谁的圈时是全场最小，谁就持有紫圈；同圈刷新个人最快则只加粗。
@@ -377,37 +385,22 @@ def fuse(hw_idx: dict[str, dict[int, HwRecord]],
                          and r.best_lap_s is not None
                          and abs(r.last_lap_s - r.best_lap_s) <= _TIE_EPS)
 
-    # GAP / INT：只能用同一圈的硬件累计用时，才是精确值。
+    # GAP / INT：只比较同圈、同一时钟的过线时间。
     # 圈数落后于领先者时不能用平均圈速折算成秒：那会得出「未完赛者比完赛者还快」
     # 这种物理上不可能的负数，那是虚假精度。F1 口径改用圈差（-N LAP）表示落后。
-    lead_t: int | None = None
-    if rows and rows[0].laps >= lead_lap:
-        lead_t = elapsed[rows[0].runner_id].get(lead_lap)
-
-    prev_t = None
-    for r in rows:
-        e = elapsed[r.runner_id]
-        if lead_t is None:
-            r.laps_down = lead_lap - r.laps
-            r.gap_s = None
-            r.int_s = None
-            r.gap_est = True
-            continue
-        if r.laps < lead_lap:
-            r.laps_down = lead_lap - r.laps
-            r.gap_s = None
-            r.int_s = None
-            r.gap_est = True
-            continue
-        t = e.get(lead_lap)
-        if t is None:
-            r.gap_s = None
-            r.int_s = None
-            r.gap_est = True
-            continue
-        r.gap_s = (t - lead_t) / 1000.0
-        r.int_s = (t - prev_t) / 1000.0 if prev_t is not None else None
-        prev_t = t
+    if rows:
+        leader = rows[0]
+        lead_t = crossing_ms[leader.runner_id]
+        prev_t = None
+        for r in rows:
+            r.laps_down = leader.laps - r.laps
+            if r.laps_down:
+                r.gap_est = True
+                continue
+            t = crossing_ms[r.runner_id]
+            r.gap_s = (t - lead_t) / 1000.0
+            r.int_s = (t - prev_t) / 1000.0 if prev_t is not None else None
+            prev_t = t
 
     return rows, notes
 
@@ -458,10 +451,24 @@ def to_terminal(text: str, color: bool) -> str:
     return _FL_RE.sub(lambda m: ANSI_PURPLE + m.group(0) + ANSI_RESET, text)
 
 
+def timing_notices(notes: list[str]) -> list[str]:
+    """计时塔与裁判报告共用的硬件数据提示。"""
+    out = []
+    for code, message in (
+        ("out_of_race", "已忽略赛程范围以外的过线记录"),
+        ("missing_elapsed", "部分过线缺少累计用时，同圈比较时统一使用基站时间戳，"
+                            "无法确定的圈时、成绩或预测显示为「—」"),
+    ):
+        runners = sorted({n.split(":", 1)[1] for n in notes if n.startswith(code + ":")})
+        if runners:
+            out.append(f"{'、'.join(runners)}：{message}。")
+    return out
+
+
 def humanize_notes(notes: list[str]) -> list[str]:
     """把内部调试码译成裁判看得懂的句子，并去掉与表尾重复的条目。"""
     uniq = list(dict.fromkeys(notes))
-    out: list[str] = []
+    out = timing_notices(uniq)
 
     mismatch = [n.split(":", 1)[1] for n in uniq if n.startswith("lap_mismatch:")]
     if mismatch:
@@ -486,16 +493,15 @@ def render(rows: list[Row], notes: list[str], simulated: bool, total_laps: int,
     lines.append("| POS | CODE | LAPS | GAP | INT | 上圈 | 最佳圈 | 瞬时速度 | 预测完赛 | 数据源 | 赛道限制 |")
     lines.append("| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |")
     for i, r in enumerate(rows, 1):
-        pos = str(i) if r.finish_s is not None else f"({i})"
+        pos = str(i) if r.laps == total_laps else f"({i})"
         gap = fmt_gap(r.gap_s, r.gap_est, i == 1, r.laps_down)
         inte = fmt_gap(r.int_s, r.gap_est, i == 1, r.laps_down)
         speed = f"{r.speed_mps:.2f}" if r.speed_mps is not None else "—"
-        proj = fmt_time(r.proj_finish_s) if r.finish_s is None else fmt_time(r.finish_s)
-        if r.finish_s is None and r.proj_finish_s is not None:
-            proj = f"~{proj}"
-        if r.laps_down > 0:
-            # 落后圈数者的预测值为纯配速外推，可能比已完赛者还快；加标记避免误读
-            proj = f"{proj}†"
+        proj = fmt_time(r.finish_s)
+        if r.proj_finish_s is not None:
+            proj = f"~{fmt_time(r.proj_finish_s)}"
+            if r.laps_down > 0:
+                proj = f"{proj}†"
         label = SOURCE_LABEL.get(r.source, r.source)
         tl = TL_LABEL.get(r.tl_state, r.tl_state)
         lines.append(f"| {pos} | {r.runner_id} | {r.laps} | {gap} | {inte} | "
@@ -506,13 +512,13 @@ def render(rows: list[Row], notes: list[str], simulated: bool, total_laps: int,
 
     # 图例只解释表里真实出现过的记号，避免全员完赛时堆一堆用不上的符号
     legend: list[str] = []
-    if any(r.finish_s is None for r in rows):
+    if any(r.laps < total_laps for r in rows):
         legend.append("POS 带括号表示未完赛，不参与正式排名")
     if any(r.laps_down > 0 for r in rows):
         legend.append("`-N LAP` 表示落后领先者 N 圈（不折算为秒）")
-    if any(r.finish_s is None and r.proj_finish_s is not None for r in rows):
+    if any(r.proj_finish_s is not None for r in rows):
         legend.append("`~` 为按当前配速外推的预测值")
-    if any(r.laps_down > 0 and r.finish_s is None for r in rows):
+    if any(r.laps_down > 0 and r.proj_finish_s is not None for r in rows):
         legend.append("`†` 表示该选手已落后圈数，其预测完赛只是按其自身配速外推，"
                       "可能小于已完赛者的成绩，**不代表名次**")
     legend.append("瞬时速度为视觉末 30 帧平均值，`—` 表示该选手无可用视觉轨迹")
@@ -575,8 +581,8 @@ def build_report(rows: list[Row], notes: list[str], simulated: bool, total_laps:
     # 一、比赛概况
     lines.append("## 一、比赛概况")
     lines.append("")
-    fin = [r for r in rows if r.finish_s is not None]
-    unfin = [r for r in rows if r.finish_s is None]
+    fin = [r for r in rows if r.laps == total_laps]
+    unfin = [r for r in rows if r.laps < total_laps]
     lines.append(f"- 场次：`{session}`；比赛格式：{total_laps} 圈；参赛人数：{len(rows)} 人"
                  f"（{('、'.join(r.runner_id for r in rows))}）")
     if fin:
@@ -599,6 +605,7 @@ def build_report(rows: list[Row], notes: list[str], simulated: bool, total_laps:
     lines.append("## 二、关键判罚提醒")
     lines.append("")
     warns = [r for r in rows if r.tl_state == "warn"]
+    unchecked = [r.runner_id for r in rows if r.tl_state == "na"]
     if warns:
         for r in warns:
             thr = (f"（阈值 `--inner-limit-m {inner_limit_m:.2f}` m）"
@@ -607,10 +614,14 @@ def build_report(rows: list[Row], notes: list[str], simulated: bool, total_laps:
                 f"- **赛道限制预警**：**{r.runner_id}** 越界 {r.tl_frames}/{r.tl_total} 帧，"
                 f"最大向内 {r.tl_max_in_m:.2f} m{thr}。该预警基于视觉轨迹推算，"
                 "需裁判最终确认；本系统不因预警改动任何成绩、名次或圈数。")
-    elif any(r.tl_state == "ok" for r in rows):
+    elif rows and not unchecked:
         lines.append("- 赛道限制：本次未发现内道切线预警（全员 `OK`）。")
+    elif len(unchecked) < len(rows):
+        lines.append("- 赛道限制：已判定的选手中未发现内道切线预警。")
     else:
-        lines.append("- 赛道限制：未判定（无视觉轨迹或未给 `--inner-limit-m`）。")
+        lines.append("- 赛道限制：未判定（无可用横向偏移样本或未给 `--inner-limit-m`）。")
+    if 0 < len(unchecked) < len(rows):
+        lines.append(f"- 赛道限制未判定：{'、'.join(unchecked)}（无可用横向偏移样本）。")
 
     mismatch = sorted({n.split(":", 1)[1].split("_")[0]
                        for n in notes if n.startswith("lap_mismatch:")})
@@ -625,14 +636,18 @@ def build_report(rows: list[Row], notes: list[str], simulated: bool, total_laps:
         "`" + d.split(":", 1)[1] + "`" for d in dups) + "（已保留最早一条）。"))
     gaps = [n for n in notes if n.startswith("lap_gap:")]
     lines.append("- 圈号断档：" + ("无。" if not gaps else "；".join(
-        "`" + g.split(":", 1)[1] + "`" for g in gaps) + "（该圈列 `—`，不插值）。"))
+        "`" + g.split(":", 1)[1] + "`" for g in gaps) + "（原始记录不连续，缺少相邻过线时不计算该圈圈时）。"))
+    lines.extend(f"- {notice}" for notice in timing_notices(notes))
     multi = [n for n in notes if n.startswith("multi_session_picked_")]
     if multi:
         lines.append(f"- 多场次：硬件文件含多个场次，本表取最后一场"
                      f"（{multi[-1].split('_', 3)[-1]}）。")
-    lines.append("- 身份映射：" + ("已显式指定（`--map`），其来源应来自赛前编号核对表。"
-                                if not id_inferred else
-                                "**为推断值**（按编号数字对应，未经核对；要出可信的表请用 `--map`）。"))
+    if not has_vision:
+        lines.append("- 身份映射：未提供视觉数据，无需映射。")
+    elif id_inferred:
+        lines.append("- 身份映射：**为推断值**（按编号数字对应，未经核对；要出可信的表请用 `--map`）。")
+    else:
+        lines.append("- 身份映射：已显式指定（`--map`），其来源应来自赛前编号核对表。")
 
     # 三、数据健康度声明
     lines.append("")
@@ -725,10 +740,53 @@ def self_test() -> int:
     dup = build_hw_index([hw("A09", 1, 50000), hw("A09", 1, 51000)], )[1]
     if not any("duplicate" in n for n in dup):
         fails.append("同圈重复未被识别")
-    # 13. 圈号断档要被识别
-    gapnotes = build_hw_index([hw("A08", 1, 1000), hw("A08", 3, 3000)])[1]
+    # 13. 断档不补圈时，保留已知成绩；后续相邻过线可恢复计圈
+    sparse, gapnotes = build_hw_index([hw("A08", 1, 60000), hw("A08", 3, 182000),
+                                       hw("A09", 3, 190000)])
     if not any("lap_gap" in n for n in gapnotes):
         fails.append("圈号断档未被识别")
+    a08, a09 = fuse(sparse, {}, {}, 3, None)[0]
+    if (a08.finish_s, a08.last_lap_s, a08.best_lap_s) != (182.0, None, 60.0):
+        fails.append("断档后不得把多圈累计用时当成上圈圈时")
+    if a09.best_lap_s is not None or a09.fl_best or a09.pb_last:
+        fails.append("只有第 3 圈过线记录时不应有最佳圈或刷紫标记")
+    sparse["A08"][4] = hw("A08", 4, 241000)
+    resumed = fuse(sparse, {}, {}, 4, None)[0][0]
+    if resumed.last_lap_s != 59.0 or not resumed.fl_last:
+        fails.append("断档后连续两圈的过线记录应恢复圈时计算")
+
+    # 赛后多报不能改变冠军、圈差或最快圈；没有终点记录时不能用更晚圈次代替
+    extra, _ = build_hw_index([hw("A", 1, 60000), hw("A", 2, 120000), hw("A", 3, 125000),
+                               hw("B", 1, 61000), hw("B", 2, 122000),
+                               hw("C", 1, 62000), hw("C", 3, 185000)])
+    a, b, c = fuse(extra, {}, {}, 2, None)[0]
+    if (a.runner_id, a.finish_s, a.best_lap_s, b.gap_s, b.int_s) != ("A", 120.0, 60.0, 2.0, 2.0):
+        fails.append("总圈数以外的过线记录影响了排名、成绩、最快圈或差距")
+    if c.finish_s is not None or c.laps_down != 1:
+        fails.append("缺少终点记录时不得用赛后过线补完赛成绩")
+    invalid, invalid_notes = build_hw_index([hw("X", 0, 0), hw("Y", 3, 182000)])
+    excluded, excluded_notes = fuse(invalid, {}, {}, 2, None)
+    if excluded or "out_of_race:X" not in invalid_notes or "out_of_race:Y" not in excluded_notes:
+        fails.append("仅有赛程外过线记录的选手不应参与排名，忽略记录应留痕")
+
+    # 只有基站时间戳也能比较过线先后，但不能推断发令时间
+    stamps, _ = build_hw_index([HwRecord("S1", 1065000, "A", 1, None, ""),
+                                HwRecord("S1", 1060000, "B", 1, None, "")])
+    timed, timing_notes = fuse(stamps, {}, {}, 1, None)
+    if timed[0].runner_id != "B" or timed[1].gap_s != 5.0 or timed[1].int_s != 5.0:
+        fails.append("仅有时间戳时应按基站过线时刻排名并算差距")
+    if any(r.finish_s is not None or r.best_lap_s is not None or r.fl_best for r in timed):
+        fails.append("缺少发令时间时不得生成零秒成绩或首圈圈时")
+    if "冠军：**B**" not in build_report(timed, timing_notes, False, 1, False, False, None, "S1"):
+        fails.append("只有时间戳时报告仍应识别完赛者")
+    stamp_table = render(timed, timing_notes, False, 1, False, has_vision=False)
+    if "| 1 | B |" not in stamp_table or "缺少累计用时" not in stamp_table or "未完赛" in stamp_table:
+        fails.append("完赛但缺少累计用时时应说明原因，不应标为未完赛")
+    stamps["A"][2] = HwRecord("S1", 1127000, "A", 2, None, "")
+    stamps["B"][2] = HwRecord("S1", 1121000, "B", 2, 121000, "")
+    b, a = fuse(stamps, {}, {}, 3, None)[0]
+    if (b.proj_finish_s, a.proj_finish_s, a.gap_s, a.last_lap_s) != (181.5, None, 6.0, 62.0):
+        fails.append("累计用时部分缺失时应保留已知用时，按同一时钟算差距和相邻圈时")
     # 14. 推断映射要留痕
     _, inferred, _ = resolve_id_map(["A01", "A02"], [1, 2], None)
     if not inferred:
@@ -869,11 +927,26 @@ def self_test() -> int:
     # 29. 无越界/无阈值时报告应如实说明；推断映射必须在报告中留痕
     idx_ok = build_hw_index([hw("F01", 1, 60000), hw("F01", 2, 120000)])[0]
     r_ok, n_ok = fuse(idx_ok, {}, {}, 2, None)
-    rep_ok = build_report(r_ok, n_ok, True, 2, True, False, None, "S1")
+    inferred_rows, inferred_notes = fuse(idx_ok, v_tl, {"F01": 1}, 2, None)
+    rep_ok = build_report(inferred_rows, inferred_notes, True, 2, True, True, None, "S1")
     if "推断" not in rep_ok:
         fails.append("推断映射未在裁判报告中留痕")
     if "未判定" not in rep_ok:
         fails.append("未给阈值时裁判报告未说明赛道限制不可判定")
+    hw_report = build_report(r_ok, n_ok, True, 2, False, False, None, "S1")
+    if "已显式指定" in hw_report or "未提供视觉数据" not in hw_report:
+        fails.append("纯手环报告不得声称已显式指定视觉映射")
+    all_ok, ok_notes = fuse(idx_ok, v_tl, {"F01": 2}, 2, None, 4.9)
+    if "全员 `OK`" not in build_report(all_ok, ok_notes, True, 2, False, True, 4.9, "S1"):
+        fails.append("全员均有样本且无预警时应保留全员 OK 提示")
+    for offset in (0.0, -5.2):
+        partial = {1: VisionAthlete(1, speed=[6.0], off=[offset])}
+        checked, alerts = fuse(idx_tl, partial, {"D01": 1}, 2, None, inner_limit_m=4.9)
+        partial_report = build_report(checked, alerts, True, 2, False, True, 4.9, "S1")
+        if "全员 `OK`" in partial_report or "未判定：D02" not in partial_report:
+            fails.append("部分选手缺少偏移样本时应列出未判定者")
+        if ("赛道限制预警" in partial_report) != (offset < -4.9):
+            fails.append("缺少其他选手的数据不应影响已有预警")
 
     # 30. --print-report 终端框：报告原文完整出现在框内，且提示已保存
     blk = format_report_block(rep)
@@ -949,6 +1022,8 @@ def main(argv: list[str] | None = None) -> int:
         return self_test()
     if not args.hardware:
         p.error("需要 --hardware（或用 --self-test）")
+    if args.laps is not None and args.laps < 1:
+        p.error("--laps 至少为 1")
 
     hw_recs, hw_doc, notes = load_hardware(Path(args.hardware), args.session)
     simulated = bool(hw_doc.get("simulated")) or any(r.source == "simulated" for r in hw_recs)
@@ -973,6 +1048,8 @@ def main(argv: list[str] | None = None) -> int:
 
     rows, fuse_notes = fuse(hw_idx, vision, id_map, total_laps, args.lap_length,
                             args.inner_limit_m)
+    if not rows:
+        raise SystemExit(f"没有圈号在 1 到 {total_laps} 之间的硬件记录")
     notes.extend(fuse_notes)
 
     text = render(rows, notes, simulated, total_laps, id_inferred,
