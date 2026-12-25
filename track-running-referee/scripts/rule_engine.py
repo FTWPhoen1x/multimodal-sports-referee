@@ -1,0 +1,659 @@
+# /// script
+# requires-python = ">=3.10"
+# dependencies = ["numpy"]   # generic 引擎经 kinematics 用到 numpy
+# ///
+"""规则引擎（RuleEngine）：把「与项目无关的运动学事实」翻译成「某个运动项目的判定」。
+
+平台分层（本模块只占第三层，视觉与运动学层完全复用）：
+
+    ① 视觉输入              ② 运动学分析            ③ 规则引擎           ④ 报告生成
+    referee_field.py   →   kinematics.py       →   rule_engine.py  →   fusion_engine.py
+    逐帧检测 / 跟踪 /     速度 / 抛物线 /         项目规则与判定        计时塔 / 裁判报告
+    跑道与场地标定        落点 / 峰值球速         （本模块）            （多模式共用）
+
+**换一个运动项目 = 新增一个 RuleEngine 子类并注册**，视觉与运动学层不动。
+
+硬约束（沿用项目诚实性红线）：
+  1. 规则引擎**只读**运动学事实，绝不覆盖或修正运动学层给出的量；
+  2. 每条判定都必须带数字证据，且 authority 恒为 `advisory`——本平台不做官方判定；
+  3. 输入不足时返回「未判定」，**不猜**（na 而非 ok）；
+  4. 阈值等参数由 `declare_params()` 声明，不在代码里写死。
+
+自检：`uv run scripts/rule_engine.py`
+"""
+from __future__ import annotations
+
+from abc import ABC, abstractmethod
+from dataclasses import dataclass, field
+from typing import Any
+
+
+# --------------------------------------------------------------------------- #
+# 数据结构：事实（运动学层产出）与判定（规则层产出）
+# --------------------------------------------------------------------------- #
+@dataclass
+class Track:
+    """一个被跟踪主体的时间序列——与运动项目无关的通用形状。
+
+    选手、球、赛马、冰壶……在规则层眼里都只是「带时间戳的二维轨迹 + 派生的速度/横向偏移」。
+    """
+    subject: str                                   # 主体标识：A05 / ball / team_home:9 …
+    t: list[float] = field(default_factory=list)   # 秒
+    x: list[float] = field(default_factory=list)   # 米（或像素，口径由 meta 声明）
+    y: list[float] = field(default_factory=list)   # 米
+    speed: list[float] = field(default_factory=list)    # m/s（运动学层算好，规则层只读）
+    lateral: list[float] = field(default_factory=list)  # 相对基准线的带符号横向偏移（负=向内/向左）
+
+
+@dataclass
+class KinematicsFacts:
+    """运动学分析层的全部产物：只有事实，没有规则。"""
+    tracks: list[Track] = field(default_factory=list)
+    meta: dict[str, Any] = field(default_factory=dict)   # fps / mpp / 基准线 / 场次 …
+
+
+@dataclass
+class Verdict:
+    """一条判定：描述「发生了什么」，并给出证据。不改任何原始量。"""
+    code: str                       # 机器可读码：track_limit / offside / shot_speed …
+    level: str                      # info / warning / alert
+    subject: str                    # 主体
+    message: str                    # 给人看的白话
+    evidence: dict[str, Any] = field(default_factory=dict)   # 数字证据（帧数、米、秒、m/s…）
+    authority: str = "advisory"     # 恒为 advisory：平台不构成官方判定
+
+    def __post_init__(self) -> None:
+        if self.authority != "advisory":
+            raise ValueError("RuleEngine 的判定恒为 advisory：平台不做官方判定")
+        if self.level not in ("info", "warning", "alert"):
+            raise ValueError(f"非法 level：{self.level}")
+
+
+@dataclass
+class RuleParam:
+    """规则引擎声明的参数：供 CLI / 配置文件注入，避免项目参数写死在代码里。"""
+    name: str
+    kind: type = float
+    default: Any = None
+    help: str = ""
+
+
+# --------------------------------------------------------------------------- #
+# 引擎抽象
+# --------------------------------------------------------------------------- #
+class RuleEngine(ABC):
+    """运动项目规则引擎的抽象基类。
+
+    子类只需三件事：
+      * ``MODE`` / ``TITLE``  —— 模式名（CLI 的 --mode 取值）与显示名
+      * ``declare_params()``  —— 本项目需要哪些参数
+      * ``evaluate()``        —— 用事实算出判定
+    """
+
+    MODE: str = ""
+    TITLE: str = ""
+
+    def __init__(self, **params: Any) -> None:
+        self.params: dict[str, Any] = {}
+        for p in self.declare_params():
+            self.params[p.name] = params.get(p.name, p.default)
+        self._apply_params()
+
+    # ---- 子类可覆写
+    def declare_params(self) -> list[RuleParam]:
+        """声明本模式的参数。默认无参数。"""
+        return []
+
+    def _apply_params(self) -> None:
+        """把 self.params 落到实例属性 / 做合法性校验（默认什么都不做）。"""
+
+    def requires(self) -> dict[str, bool]:
+        """声明需要运动学层提供哪些能力，供上层校验输入是否够用。"""
+        return {"tracks": True}
+
+    def missing_inputs(self, facts: KinematicsFacts) -> list[str]:
+        """返回缺失的必要输入；非空表示本引擎只能给「未判定」。"""
+        out: list[str] = []
+        req = self.requires()
+        if req.get("tracks") and not facts.tracks:
+            out.append("tracks")
+        if req.get("lateral") and not any(tr.lateral for tr in facts.tracks):
+            out.append("lateral")
+        return out
+
+    # ---- 必须实现
+    @abstractmethod
+    def evaluate(self, facts: KinematicsFacts) -> list[Verdict]:
+        """把运动学事实翻译成判定。**只读 facts，不得修改。**"""
+
+    # ---- 通用
+    def describe(self) -> str:
+        ps = "、".join(f"{p.name}={self.params[p.name]}" for p in self.declare_params())
+        return f"{self.MODE}（{self.TITLE}）" + (f"｜参数：{ps}" if ps else "")
+
+    def unmet_note(self, facts: KinematicsFacts) -> Verdict | None:
+        """输入不足时统一产出的「未判定」条目（避免各引擎各写一套）。"""
+        miss = self.missing_inputs(facts)
+        if not miss:
+            return None
+        return Verdict(code=f"{self.MODE}_unavailable", level="info", subject="全场",
+                       message=f"缺少必要输入：{'、'.join(miss)}，本模式不作判定。",
+                       evidence={"missing": miss})
+
+
+# --------------------------------------------------------------------------- #
+# 通用几何判定助手（场地界内外 / 目标区）——与运动项目无关，各引擎复用
+# --------------------------------------------------------------------------- #
+def court_in_out(x: float, y: float, court: tuple[float, float, float, float]) -> tuple[bool, float]:
+    """场地界内/界外：court = (x0, x1, y0, y1)（米）。返回 (是否在界内, 越界距离米)。"""
+    x0, x1, y0, y1 = court
+    if x0 <= x <= x1 and y0 <= y <= y1:
+        return True, 0.0
+    dx = max(x0 - x, x - x1, 0.0)
+    dy = max(y0 - y, y - y1, 0.0)
+    return False, (dx * dx + dy * dy) ** 0.5
+
+
+# --------------------------------------------------------------------------- #
+# 模式注册表：--mode 的取值 = 各引擎声明的 MODE
+# --------------------------------------------------------------------------- #
+REGISTRY: dict[str, type[RuleEngine]] = {}
+
+
+def register_engine(cls: type[RuleEngine]) -> type[RuleEngine]:
+    if not cls.MODE:
+        raise ValueError(f"{cls.__name__} 必须声明 MODE")
+    if cls.MODE in REGISTRY:
+        raise ValueError(f"模式 {cls.MODE} 已被 {REGISTRY[cls.MODE].__name__} 占用")
+    REGISTRY[cls.MODE] = cls
+    return cls
+
+
+def get_engine(mode: str, **params: Any) -> RuleEngine:
+    if mode not in REGISTRY:
+        raise KeyError(f"未知模式 {mode}；可用：{', '.join(available_modes())}")
+    return REGISTRY[mode](**params)
+
+
+def available_modes() -> list[str]:
+    return sorted(REGISTRY)
+
+
+# --------------------------------------------------------------------------- #
+# 内置引擎① 田径（把已有判定搬进新抽象，行为保持不变）
+# --------------------------------------------------------------------------- #
+@register_engine
+class TrackRuleEngine(RuleEngine):
+    """田径场地赛：内道切线（Track Limits）预警。
+
+    这是把既有的田径判定**原样**搬进新抽象：同样的阈值语义（off < -inner_limit 即越界）、
+    同样的证据字段（越界帧数 / 样本数 / 最大向内偏移），因此表格与可视化输出不变。
+    """
+
+    MODE = "track"
+    TITLE = "田径场地赛"
+
+    def declare_params(self) -> list[RuleParam]:
+        return [RuleParam("inner_limit_m", float, None,
+                          "内侧白线位置：相对视觉中心线向内多少米（取 field 输出的 band_half_m）")]
+
+    def _apply_params(self) -> None:
+        v = self.params.get("inner_limit_m")
+        self.inner_limit_m: float | None = float(v) if v is not None else None
+
+    def requires(self) -> dict[str, bool]:
+        return {"tracks": True, "lateral": True}
+
+    def evaluate(self, facts: KinematicsFacts) -> list[Verdict]:
+        out: list[Verdict] = []
+        note = self.unmet_note(facts)
+        if note is not None:
+            out.append(note)
+            return out
+        if self.inner_limit_m is None:
+            out.append(Verdict(code="track_limit", level="info", subject="全场",
+                               message="未给内道白线位置（inner_limit_m），赛道限制不作判定。",
+                               evidence={"reason": "no_threshold"}))
+            return out
+
+        thr = self.inner_limit_m
+        for tr in facts.tracks:
+            if not tr.lateral:
+                out.append(Verdict(code="track_limit", level="info", subject=tr.subject,
+                                   message="无横向偏移样本，赛道限制未判定。",
+                                   evidence={"samples": 0}))
+                continue
+            over = [o for o in tr.lateral if o < -thr]
+            if over:
+                out.append(Verdict(
+                    code="track_limit", level="warning", subject=tr.subject,
+                    message=(f"越过内道白线：越界 {len(over)}/{len(tr.lateral)} 帧，"
+                             f"最大向内 {abs(min(over)):.2f} m（阈值 {thr:.2f} m）。需裁判最终确认。"),
+                    evidence={"violating_samples": len(over), "samples": len(tr.lateral),
+                              "max_inward_m": round(abs(min(over)), 3), "threshold_m": thr}))
+            else:
+                out.append(Verdict(code="track_limit", level="info", subject=tr.subject,
+                                   message="未发现内道切线。",
+                                   evidence={"violating_samples": 0, "samples": len(tr.lateral)}))
+        return out
+
+
+# --------------------------------------------------------------------------- #
+# 预留引擎② 足球（占位：声明扩展点，待实现）
+# --------------------------------------------------------------------------- #
+@register_engine
+class FootballRuleEngine(RuleEngine):
+    """足球：半自动越位（SAOT）——动态越位线 + 越位预警。
+
+    规则（简化）：在球被传出的瞬间，进攻球员若越过「倒数第二名防守队员」所在的线
+    （动态越位线）且身处对方半场，即疑似越位。本引擎只负责这条几何判定，
+    射门球速 / 落点预测复用 generic 模式的运动学实现，不在此处重复。
+    **只预警、不判罚**：越位判定的生效帧需要 VAR / 裁判在高帧率下复核。
+    """
+
+    MODE = "football"
+    TITLE = "足球"
+
+    def declare_params(self) -> list[RuleParam]:
+        return [RuleParam("attack_direction", float, 1.0, "进攻方向：+1 表示向 +x 攻，-1 表示向 -x 攻"),
+                RuleParam("half_x", float, None, "中线 x（米）；不给则取全体球员 x 的中位数"),
+                RuleParam("offside_line_x", float, None, "强制指定越位线 x（米）；不给则由防守方位置计算"),
+                RuleParam("pitch_x1", float, 105.0, "场地长（米），用于出界判定"),
+                RuleParam("pitch_y1", float, 68.0, "场地宽（米），用于出界判定"),
+                RuleParam("goal_x", float, 105.0, "球门线 x（米），用于进球判定"),
+                RuleParam("post_y0", float, 30.34, "近门柱 y（米）"),
+                RuleParam("post_y1", float, 37.66, "远门柱 y（米）")]
+
+    def evaluate(self, facts: KinematicsFacts) -> list[Verdict]:
+        out: list[Verdict] = []
+        att = [tr for tr in facts.tracks if tr.subject.lower().startswith(("att", "atk"))]
+        deff = [tr for tr in facts.tracks if tr.subject.lower().startswith("def")]
+        if not att or not deff:
+            out.append(Verdict(code="offside_unavailable", level="info", subject="全场",
+                               message="缺进攻方或防守方轨迹，无法判定越位。",
+                               evidence={"attackers": len(att), "defenders": len(deff)}))
+            return out
+
+        direction = 1.0 if float(self.params.get("attack_direction", 1.0)) >= 0 else -1.0
+
+        def last_x(tr: Track) -> float:
+            return float(tr.x[-1])
+
+        # 中线
+        half = self.params.get("half_x")
+        if half is None:
+            allx = sorted(last_x(tr) for tr in att + deff)
+            half = allx[len(allx) // 2]
+        half = float(half)
+
+        # 动态越位线 = 倒数第二名防守队员（离本方球门第二近）的 x
+        forced = self.params.get("offside_line_x")
+        if forced is not None:
+            line = float(forced)
+        else:
+            defxs = sorted((last_x(tr) for tr in deff), reverse=(direction > 0))
+            line = float(defxs[1]) if len(defxs) >= 2 else float(defxs[0])
+        out.append(Verdict(code="offside_line", level="info", subject="越位线",
+                           message=f"动态越位线 x = {line:.2f} m（倒数第二名防守队员，共 {len(deff)} 名防守）。",
+                           evidence={"offside_line_x": round(line, 3), "defenders": len(deff),
+                                     "attack_direction": direction, "half_x": round(half, 3)}))
+
+        for tr in att:
+            ax = last_x(tr)
+            beyond = (ax - line) * direction > 0       # 越过越位线（朝进攻方向）
+            in_half = (ax - half) * direction > 0      # 身处对方半场
+            if beyond and in_half:
+                margin = abs(ax - line)
+                out.append(Verdict(code="offside", level="warning", subject=tr.subject,
+                                   message=(f"疑似越位：位于动态越位线之后 {margin:.2f} m"
+                                            f"（越位线 {line:.2f} m）。需 VAR / 裁判最终复核。"),
+                                   evidence={"x": round(ax, 3), "offside_line_x": round(line, 3),
+                                             "margin_m": round(margin, 3), "in_opponent_half": True}))
+            else:
+                out.append(Verdict(code="offside", level="info", subject=tr.subject,
+                                   message="未越位（在越位线内侧或本方半场）。",
+                                   evidence={"x": round(ax, 3), "offside_line_x": round(line, 3),
+                                             "in_opponent_half": bool(in_half)}))
+
+        # 出界 / 进球（需要球轨迹）
+        ball = next((tr for tr in facts.tracks if "ball" in tr.subject.lower()), None)
+        if ball is not None and ball.x:
+            pitch = (0.0, float(self.params["pitch_x1"]), 0.0, float(self.params["pitch_y1"]))
+            goal_x = float(self.params["goal_x"])
+            py0, py1 = float(self.params["post_y0"]), float(self.params["post_y1"])
+            # 进球优先：球越过球门线且在两门柱之间
+            scored = any(float(x) >= goal_x and py0 <= float(y) <= py1
+                         for x, y in zip(ball.x, ball.y))
+            if scored:
+                out.append(Verdict(code="goal", level="alert", subject="球",
+                                   message="进球！球越过球门线且在两门柱之间。",
+                                   evidence={"goal_x": goal_x, "post_y": [py0, py1],
+                                             "note": "2D 俯视不含高度，横梁争议需复核"}))
+            else:
+                bx, by = float(ball.x[-1]), float(ball.y[-1])
+                inside, margin = court_in_out(bx, by, pitch)
+                if not inside:
+                    out.append(Verdict(code="out_of_bounds", level="warning", subject="球",
+                                       message=f"出界：球 ({bx:.2f}, {by:.2f}) 超出场地 {margin:.2f} m。",
+                                       evidence={"x": bx, "y": by, "out_by_m": round(margin, 3)}))
+                else:
+                    out.append(Verdict(code="out_of_bounds", level="info", subject="球",
+                                       message="球在界内。", evidence={"x": bx, "y": by}))
+        return out
+
+
+# --------------------------------------------------------------------------- #
+# 预留引擎③ 通用球类（占位：抛物线拟合 + 落点预测 + 峰值球速）
+# --------------------------------------------------------------------------- #
+@register_engine
+class GenericBallRuleEngine(RuleEngine):
+    """通用球类：抛物线拟合 / 落点预测 / 峰值球速。
+
+    物理量全部委托给运动学层（kinematics.py），本类只负责把结果翻译成判定，
+    因此篮球、羽毛球、排球等可以直接复用同一套运动学实现。
+    """
+
+    MODE = "generic"
+    TITLE = "通用球类"
+
+    def declare_params(self) -> list[RuleParam]:
+        return [RuleParam("gravity", float, 9.81, "重力加速度（m/s²）"),
+                RuleParam("ground_y", float, None, "地面在场地坐标下的 y（米），用于求落点")]
+
+    def evaluate(self, facts: KinematicsFacts) -> list[Verdict]:
+        import kinematics  # 运动学层（同目录，惰性导入以便本模块独立）
+
+        out: list[Verdict] = []
+        # 找球：优先 subject 含 "ball"，否则取第一条轨迹
+        balls = [tr for tr in facts.tracks if "ball" in tr.subject.lower()] or facts.tracks
+        if not balls:
+            out.append(Verdict(code="ball_unavailable", level="info", subject="球",
+                               message="没有检测到球体轨迹，无法判定。",
+                               evidence={"reason": "no_ball"}))
+            return out
+        tr = balls[0]
+        if len(tr.t) < 5:
+            out.append(Verdict(code="ball_unavailable", level="info", subject=tr.subject,
+                               message=f"轨迹样本过少（{len(tr.t)} 帧），无法拟合抛物线。",
+                               evidence={"samples": len(tr.t)}))
+            return out
+
+        gravity = float(self.params.get("gravity", 9.81))
+        ground_y = self.params.get("ground_y")
+        ground_y = float(ground_y) if ground_y is not None else float(min(tr.y))
+        try:
+            fit = kinematics.fit_projectile(tr.t, tr.x, tr.y)
+        except ValueError as exc:
+            out.append(Verdict(code="ball_unavailable", level="warning", subject=tr.subject,
+                               message=f"抛物线拟合失败：{exc}", evidence={}))
+            return out
+        land = kinematics.predict_landing(fit, ground_y)
+        pk = kinematics.peak_speed(fit, land[0] if land else None)
+
+        out.append(Verdict(
+            code="ball_speed", level="info", subject=tr.subject,
+            message=(f"峰值球速 {pk:.2f} m/s（出手 {fit.launch_speed():.2f} m/s，"
+                     f"拟合优度 {fit.r2:.3f}）。"),
+            evidence={"peak_speed_mps": round(pk, 3),
+                      "launch_speed_mps": round(fit.launch_speed(), 3),
+                      "vx": round(fit.vx, 3), "vy0": round(fit.vy0, 3),
+                      "ay": round(fit.ay, 3), "gravity_ref": gravity, "r2": round(fit.r2, 4)}))
+        if land is not None:
+            out.append(Verdict(
+                code="landing", level="info", subject=tr.subject,
+                message=(f"预测落点 x = {land[1]:.2f} m（落地时刻 {land[0]:.2f} s，"
+                         f"地面 y = {ground_y:.2f} m）。"),
+                evidence={"x_land_m": round(land[1], 3), "t_land_s": round(land[0], 3),
+                          "ground_y_m": round(ground_y, 3)}))
+        else:
+            out.append(Verdict(code="landing", level="warning", subject=tr.subject,
+                               message="无法预测落点（抛物线无实根或已在地面之下）。",
+                               evidence={"r2": round(fit.r2, 4)}))
+        return out
+
+
+# --------------------------------------------------------------------------- #
+# 内置引擎④ 网球（新增运动 = 一个插件子类，视觉代码零改动）
+# --------------------------------------------------------------------------- #
+@register_engine
+class TennisRuleEngine(RuleEngine):
+    """网球：界内 / 界外（IN / OUT）。
+
+    把球的落点坐标与场地边界做一次几何包含判定即可——这正是「同一套轨迹 + 换场地参数
+    就能化身该项目 AI 鹰眼」的最小证明：本引擎**不碰任何视觉追踪代码**，只读落点。
+    **只预警、不判罚**：压线球需鹰眼 / 裁判最终确认。
+    """
+
+    MODE = "tennis"
+    TITLE = "网球"
+
+    def declare_params(self) -> list[RuleParam]:
+        # 标准单打场地 23.77 × 8.23 m（双打 10.97 m）；以场地左下角为原点
+        return [RuleParam("court_x0", float, 0.0, "场地 x 下界（米）"),
+                RuleParam("court_x1", float, 23.77, "场地 x 上界（米）"),
+                RuleParam("court_y0", float, 0.0, "场地 y 下界（米）"),
+                RuleParam("court_y1", float, 8.23, "场地 y 上界（米，单打）")]
+
+    def evaluate(self, facts: KinematicsFacts) -> list[Verdict]:
+        balls = [tr for tr in facts.tracks if "ball" in tr.subject.lower()] or facts.tracks
+        if not balls or not balls[0].x:
+            return [Verdict(code="in_out_unavailable", level="info", subject="球",
+                            message="没有球的落点坐标，无法判定界内外。",
+                            evidence={"reason": "no_landing"})]
+        tr = balls[0]
+        lx, ly = float(tr.x[-1]), float(tr.y[-1])
+        x0, x1 = float(self.params["court_x0"]), float(self.params["court_x1"])
+        y0, y1 = float(self.params["court_y0"]), float(self.params["court_y1"])
+        if x0 <= lx <= x1 and y0 <= ly <= y1:
+            return [Verdict(code="in_out", level="info", subject=tr.subject,
+                            message=f"界内（IN）：落点 ({lx:.2f}, {ly:.2f}) 在场地边界内。",
+                            evidence={"x": lx, "y": ly, "in": True, "court": [x0, x1, y0, y1]})]
+        dx = max(x0 - lx, lx - x1, 0.0)
+        dy = max(y0 - ly, ly - y1, 0.0)
+        margin = (dx * dx + dy * dy) ** 0.5
+        return [Verdict(code="in_out", level="warning", subject=tr.subject,
+                        message=(f"出界（OUT）：落点 ({lx:.2f}, {ly:.2f}) 超出边界 {margin:.2f} m。"
+                                 "需鹰眼 / 裁判最终确认。"),
+                        evidence={"x": lx, "y": ly, "in": False,
+                                  "out_by_m": round(margin, 3), "court": [x0, x1, y0, y1]})]
+
+
+# --------------------------------------------------------------------------- #
+# 低代码插件⑤⑥ 篮球 / 羽毛球（直接复用通用球类的运动学实现，零新增算法）
+# --------------------------------------------------------------------------- #
+@register_engine
+class BasketballRuleEngine(GenericBallRuleEngine):
+    """篮球：投篮抛物线 / 落点 / 峰值球速（继承 generic）+ 进球 / 出界（本类叠加）。
+
+    **低代码扩展示范**：物理判定全部继承 GenericBallRuleEngine——抛物线就是抛物线。
+    本类只叠加篮球特有的场地判定（进球区 / 场地边界），零新增物理算法。
+    """
+    MODE = "basketball"
+    TITLE = "篮球"
+
+    def declare_params(self) -> list[RuleParam]:
+        return super().declare_params() + [
+            RuleParam("court_x1", float, 28.0, "场地长（米）"),
+            RuleParam("court_y1", float, 15.0, "场地宽（米）"),
+            RuleParam("hoop_x", float, None, "篮筐中心 x（米）"),
+            RuleParam("hoop_y", float, None, "篮筐中心 y（米）"),
+            RuleParam("hoop_r", float, 0.225, "篮筐半径（米）")]
+
+    def evaluate(self, facts: KinematicsFacts) -> list[Verdict]:
+        out = super().evaluate(facts)   # 抛物线 / 落点 / 峰值球速
+        ball = next((tr for tr in facts.tracks if "ball" in tr.subject.lower()), None)
+        if ball is None or not ball.x:
+            return out
+        # 进球：球轨迹穿过篮筐区域（2D 俯视不含高度，压筐/擦筐需复核）
+        hx, hy = self.params.get("hoop_x"), self.params.get("hoop_y")
+        if hx is not None and hy is not None:
+            hr = float(self.params["hoop_r"])
+            scored = any((float(x) - hx) ** 2 + (float(y) - hy) ** 2 <= hr * hr
+                         for x, y in zip(ball.x, ball.y))
+            out.append(Verdict(code="goal",
+                               level="alert" if scored else "info", subject="球",
+                               message=("进球！球穿过篮筐区域。" if scored else "未进球（球未穿过篮筐区域）。")
+                               + "（2D 俯视不含高度，压筐争议需裁判复核）",
+                               evidence={"hoop": [hx, hy, hr], "scored": scored}))
+        # 出界
+        court = (0.0, float(self.params["court_x1"]), 0.0, float(self.params["court_y1"]))
+        bx, by = float(ball.x[-1]), float(ball.y[-1])
+        inside, margin = court_in_out(bx, by, court)
+        out.append(Verdict(code="out_of_bounds",
+                           level="warning" if not inside else "info", subject="球",
+                           message=(f"出界：球 ({bx:.2f}, {by:.2f}) 超出场地 {margin:.2f} m。"
+                                    if not inside else "球在界内。"),
+                           evidence={"x": bx, "y": by, "out_by_m": round(margin, 3)}))
+        return out
+
+
+@register_engine
+class BadmintonRuleEngine(GenericBallRuleEngine):
+    """羽毛球：极限球速 / 落点预测（继承 generic）+ 界内外（本类叠加）。
+
+    同篮球，物理判定继承 generic；本类只叠加羽毛球场地的界内 / 界外判定。
+    """
+    MODE = "badminton"
+    TITLE = "羽毛球"
+
+    def declare_params(self) -> list[RuleParam]:
+        return super().declare_params() + [
+            RuleParam("court_x1", float, 13.4, "场地长（米）"),
+            RuleParam("court_y1", float, 5.18, "场地宽（米，单打）")]
+
+    def evaluate(self, facts: KinematicsFacts) -> list[Verdict]:
+        out = super().evaluate(facts)   # 极限球速 / 落点预测
+        ball = next((tr for tr in facts.tracks if "ball" in tr.subject.lower()), None)
+        if ball is None or not ball.x:
+            return out
+        court = (0.0, float(self.params["court_x1"]), 0.0, float(self.params["court_y1"]))
+        bx, by = float(ball.x[-1]), float(ball.y[-1])
+        inside, margin = court_in_out(bx, by, court)
+        out.append(Verdict(code="in_out",
+                           level="warning" if not inside else "info", subject="球",
+                           message=(f"界外（OUT）：落点 ({bx:.2f}, {by:.2f}) 超出边界 {margin:.2f} m。需鹰眼复核。"
+                                    if not inside else f"界内（IN）：落点 ({bx:.2f}, {by:.2f}) 在场地边界内。"),
+                           evidence={"x": bx, "y": by, "in": inside, "out_by_m": round(margin, 3)}))
+        return out
+
+
+# --------------------------------------------------------------------------- #
+# 自检：注册表可用 + 新抽象对既有田径判定的行为一致性
+# --------------------------------------------------------------------------- #
+def _self_check() -> int:
+    fails: list[str] = []
+
+    if available_modes() != ["badminton", "basketball", "football", "generic", "tennis", "track"]:
+        fails.append(f"模式表异常：{available_modes()}")
+
+    facts = KinematicsFacts(
+        tracks=[Track("A05", t=[0.0, 1.0, 2.0], x=[0.0, 6.0, 12.0], y=[0.0, 0.0, 0.0],
+                      speed=[6.0, 6.1, 6.0], lateral=[0.2, -4.90, 0.1]),
+                Track("A01", t=[0.0, 1.0, 2.0], x=[0.0, 6.2, 12.4], y=[0.0, 0.0, 0.0],
+                      speed=[6.2, 6.2, 6.2], lateral=[0.1, 0.3, -0.2])],
+        meta={"fps": 30, "mpp": 0.3})
+
+    eng = get_engine("track", inner_limit_m=4.12)
+    vs = eng.evaluate(facts)
+    a05 = [v for v in vs if v.subject == "A05"][0]
+    a01 = [v for v in vs if v.subject == "A01"][0]
+    if a05.level != "warning" or a05.evidence.get("violating_samples") != 1:
+        fails.append(f"越界判定异常：{a05.level} / {a05.evidence}")
+    if abs(a05.evidence.get("max_inward_m", 0) - 4.90) > 1e-9:
+        fails.append(f"越界深度异常：{a05.evidence}")
+    if a01.level != "info" or a01.evidence.get("violating_samples") != 0:
+        fails.append(f"合规选手被误判：{a01.level} / {a01.evidence}")
+    if any(v.authority != "advisory" for v in vs):
+        fails.append("判定 authority 必须恒为 advisory")
+
+    if get_engine("track").evaluate(facts)[0].evidence.get("reason") != "no_threshold":
+        fails.append("未给阈值时应输出「未判定」")
+    if get_engine("track", inner_limit_m=4.12).evaluate(KinematicsFacts())[0].code != "track_unavailable":
+        fails.append("无事实输入时应输出「未判定」")
+
+    # football 已实现：动态越位线 + 越位判定
+    ff = KinematicsFacts(tracks=[
+        Track("att:A1", x=[93.0]), Track("att:A2", x=[87.0]),
+        Track("def:D1", x=[103.0]), Track("def:D2", x=[90.0]), Track("def:D3", x=[88.0])])
+    fv = get_engine("football").evaluate(ff)
+    foff = [v for v in fv if v.code == "offside" and v.level == "warning"]
+    if len(foff) != 1 or foff[0].subject != "att:A1":
+        fails.append(f"football 越位判定异常：{[(v.subject, v.level) for v in fv if v.code == 'offside']}")
+    fline = [v for v in fv if v.code == "offside_line"]
+    if not fline or abs(fline[0].evidence["offside_line_x"] - 90.0) > 1e-9:
+        fails.append(f"football 越位线异常：{[v.evidence for v in fline]}")
+    if any(v.authority != "advisory" for v in fv):
+        fails.append("football 判定 authority 必须恒为 advisory")
+
+    # tennis 已实现：界内 / 界外
+    tin = get_engine("tennis").evaluate(KinematicsFacts(tracks=[Track("ball", x=[12.0], y=[4.0])]))
+    tout = get_engine("tennis").evaluate(KinematicsFacts(tracks=[Track("ball", x=[12.0], y=[9.5])]))
+    if not any(v.code == "in_out" and v.evidence.get("in") for v in tin):
+        fails.append("tennis 界内判定异常")
+    if not any(v.code == "in_out" and v.evidence.get("in") is False for v in tout):
+        fails.append("tennis 界外判定异常")
+    # 低代码插件：basketball / badminton 直接复用 generic 的抛物线与落点
+    bt = [i * 0.1 for i in range(16)]
+    bx = [2.0 + 4.0 * x for x in bt]
+    by = [2.0 + 8.0 * x + 0.5 * (-9.81) * x * x for x in bt]
+    for mode in ("basketball", "badminton"):
+        bv = get_engine(mode).evaluate(KinematicsFacts(tracks=[Track("ball", t=bt, x=bx, y=by)]))
+        if not any(v.code == "landing" for v in bv):
+            fails.append(f"{mode}（低代码插件）未复用 generic 的落点判定")
+        if any(v.authority != "advisory" for v in bv):
+            fails.append(f"{mode} 判定 authority 必须恒为 advisory")
+
+    # 足球出界 / 进球；篮球进球 / 出界；羽毛球界内外
+    # 进球：球越过球门线（105）且在门柱之间（30.34~37.66）
+    fgoal = get_engine("football").evaluate(KinematicsFacts(tracks=[
+        Track("att:A1", x=[93.0]), Track("def:D1", x=[103.0]), Track("def:D2", x=[90.0]), Track("def:D3", x=[88.0]),
+        Track("ball", x=[100.0, 106.0], y=[34.0, 34.0])]))
+    if not any(v.code == "goal" and v.level == "alert" for v in fgoal):
+        fails.append("football 进球判定异常")
+    # 出界：球出场地（y=75 > 68 界外）
+    fout = get_engine("football").evaluate(KinematicsFacts(tracks=[
+        Track("att:A1", x=[93.0]), Track("def:D1", x=[103.0]), Track("def:D2", x=[90.0]), Track("def:D3", x=[88.0]),
+        Track("ball", x=[50.0], y=[75.0])]))
+    if not any(v.code == "out_of_bounds" and v.level == "warning" for v in fout):
+        fails.append("football 出界判定异常")
+    # 篮球进球：球轨迹穿过篮筐中心（25.0, 7.5）
+    bgoal = get_engine("basketball", hoop_x=25.0, hoop_y=7.5).evaluate(KinematicsFacts(tracks=[
+        Track("ball", t=[0.0, 1.0, 2.0], x=[20.0, 25.0, 26.0], y=[7.0, 7.5, 8.0])]))
+    if not any(v.code == "goal" and v.level == "alert" for v in bgoal):
+        fails.append("basketball 进球判定异常")
+    # 篮球出界：球出场地
+    bout = get_engine("basketball", hoop_x=25.0, hoop_y=7.5).evaluate(KinematicsFacts(tracks=[
+        Track("ball", t=[0.0], x=[30.0], y=[16.0])]))   # (30,16) 超出 28x15 → 出界
+    if not any(v.code == "out_of_bounds" and v.level == "warning" for v in bout):
+        fails.append("basketball 出界判定异常")
+    # 羽毛球界内外：落点 (14,6) 超出 13.4x5.18 → 界外
+    badout = get_engine("badminton").evaluate(KinematicsFacts(tracks=[
+        Track("ball", x=[13.0, 14.0], y=[3.0, 6.0])]))
+    if not any(v.code == "in_out" and v.evidence.get("in") is False for v in badout):
+        fails.append("badminton 界外判定异常")
+    # generic 已实现：应给出球速与落点判定
+    gvx, gvy0, gg, gy0 = 4.0, 8.0, -9.81, 2.0
+    gt = [i * 0.1 for i in range(16)]
+    gx = [2.0 + gvx * x for x in gt]
+    gy = [gy0 + gvy0 * x + 0.5 * gg * x * x for x in gt]
+    gv = get_engine("generic").evaluate(KinematicsFacts(tracks=[Track("ball", t=gt, x=gx, y=gy)]))
+    land_v = [v for v in gv if v.code == "landing"]
+    spd_v = [v for v in gv if v.code == "ball_speed"]
+    if not land_v or not (7.0 < land_v[0].evidence["x_land_m"] < 10.0):
+        fails.append(f"generic 落点判定异常：{[v.evidence for v in land_v]}")
+    if not spd_v or not (8.0 < spd_v[0].evidence["peak_speed_mps"] < 12.0):
+        fails.append(f"generic 球速判定异常：{[v.evidence for v in spd_v]}")
+    if any(v.authority != "advisory" for v in gv):
+        fails.append("generic 判定 authority 必须恒为 advisory")
+
+    if fails:
+        print("规则引擎自检失败：")
+        for f in fails:
+            print("  -", f)
+        return 1
+    print(f"规则引擎自检通过；已注册模式：{', '.join(available_modes())}")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(_self_check())
