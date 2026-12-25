@@ -1,0 +1,1 @@
+R1-02 中 rule_engine.py:348-368，direction=-1、goal_x=0、x=[1,-1],y=[34,34] 报 out_of_bounds 漏 goal。建议 (x-goal_x)*direction>=0 加相邻帧跨越。
