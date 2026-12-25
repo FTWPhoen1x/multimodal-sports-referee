@@ -65,9 +65,11 @@ def synth_video(path: Path, fps: float, seconds: float, w: int, h: int) -> dict:
 # --------------------------------------------------------------------------- #
 # 2) 视觉：背景中值差分跟踪球心
 # --------------------------------------------------------------------------- #
-def detect_ball(video: Path) -> tuple[list[float], list[float], list[float], float, np.ndarray]:
+def detect_ball(video: Path, fps_override: float | None = None
+                ) -> tuple[list[float], list[float], list[float], float, np.ndarray]:
     """返回 (t[], x_px[], y_px[], fps, 干净底图)。底图 = 全帧中值（去掉运动的球）。"""
     cap = cv2.VideoCapture(str(video))
+    metadata_fps = cap.get(cv2.CAP_PROP_FPS)
     frames = []
     while True:
         ok, fr = cap.read()
@@ -77,7 +79,10 @@ def detect_ball(video: Path) -> tuple[list[float], list[float], list[float], flo
     cap.release()
     if not frames:
         raise SystemExit(f"读不到视频帧：{video}")
-    fps = 60.0
+    fps, metadata_fps, fps_mismatch = kinematics.resolve_video_fps(metadata_fps, fps_override)
+    if fps_mismatch:
+        print(f"# 警告：指定帧率 {fps:.2f} 与视频元数据帧率 {metadata_fps:.2f} 不一致；"
+              f"时间戳按 {fps:.2f} fps 计算。", flush=True)
     grays = [cv2.cvtColor(f, cv2.COLOR_BGR2GRAY) for f in frames]
     bg = np.median(np.stack(grays), axis=0).astype(np.uint8)
     ts, xs, ys = [], [], []
@@ -122,9 +127,11 @@ def main() -> int:
     p.add_argument("--video", default=None, help="已有素材；不给则现场合成")
     p.add_argument("--out-image", default="落点分析.png")
     p.add_argument("--out-video", default=None)
-    p.add_argument("--fps", type=float, default=60.0)
+    p.add_argument("--fps", type=float, default=None,
+                   help="覆盖帧率；合成视频缺省 60 fps，已有视频缺省读取元数据")
     p.add_argument("--seconds", type=float, default=2.5)
     args = p.parse_args()
+    synth_fps = args.fps if args.fps is not None else 60.0
 
     work = Path("referee-timer-selftest")
     work.mkdir(parents=True, exist_ok=True)
@@ -136,12 +143,12 @@ def main() -> int:
         print(f"# 使用已有素材：{video}")
     else:
         video = work / "ball_flight.mp4"
-        truth = synth_video(video, args.fps, args.seconds, 960, 540)
+        truth = synth_video(video, synth_fps, args.seconds, 960, 540)
         print(f"# 已合成球飞视频：{video}（真值 初速 {math.hypot(truth['vx0'], truth['vy0']):.2f} m/s，"
               f"落点 x={truth['x_land']:.2f} m）")
 
     # 2) 视觉：跟踪球心
-    ts, xs, ys, fps, bg = detect_ball(video)
+    ts, xs, ys, fps, bg = detect_ball(video, args.fps)
     print(f"# 检测到球心轨迹 {len(ts)} 帧（{fps:.0f} fps）")
     if len(ts) < 5:
         raise SystemExit("检测到的球轨迹过少，无法拟合")

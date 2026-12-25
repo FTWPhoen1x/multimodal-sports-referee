@@ -76,8 +76,8 @@ uv run scripts/fusion_engine.py --hardware hardware_data.json --vision field.csv
 
 ### 2.2 代码事实与 SOP 的差异（必须知道，别在台上被问住）
 
-`field` 子命令**内置**的体检是"警告后继续"——体检未过只打警告，除非显式加 `--skip-probe`。
-**SOP 比代码更严**：本助手在阶段 1 未通过时必须停下，不得依赖 `field` 的内置行为继续出表。
+`field` 子命令默认执行内置体检；体检未过时退出码为 2，不分析、不写 CSV/JSON 成绩，并输出 `status="probe_failed"` 与未通过原因。只有显式加 `--skip-probe` 时才继续，此时终端和成绩 JSON 必须标明 `probe_verdict="skipped"`。
+**SOP 与代码一致**：本助手在阶段 1 未通过时必须停下，不得依赖警告继续出表。
 `--skip-probe` 只在用户**明确要求**时使用，且交付说明里必须写明"本次已跳过素材体检，结果不可作为演示证据"。
 
 ### 2.3 阶段 2 的饱和守卫（第二道防线）
