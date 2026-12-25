@@ -25,6 +25,7 @@ from __future__ import annotations
 
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
+from math import isfinite
 from typing import Any
 
 
@@ -239,7 +240,7 @@ class TrackRuleEngine(RuleEngine):
 
 
 # --------------------------------------------------------------------------- #
-# 预留引擎② 足球（占位：声明扩展点，待实现）
+# 足球：越位位置预警、进球与界内外
 # --------------------------------------------------------------------------- #
 @register_engine
 class FootballRuleEngine(RuleEngine):
@@ -265,9 +266,18 @@ class FootballRuleEngine(RuleEngine):
                 RuleParam("post_y1", float, 37.66, "远门柱 y（米）")]
 
     def evaluate(self, facts: KinematicsFacts) -> list[Verdict]:
+        ball = next((tr for tr in facts.tracks if "ball" in tr.subject.lower()), None)
+        out = self._evaluate_offside(facts)
+        if ball is not None and ball.x and len(ball.x) == len(ball.y):
+            out.extend(self._evaluate_ball(ball))
+        return out
+
+    def _evaluate_offside(self, facts: KinematicsFacts) -> list[Verdict]:
         out: list[Verdict] = []
-        att = [tr for tr in facts.tracks if tr.subject.lower().startswith(("att", "atk"))]
-        deff = [tr for tr in facts.tracks if tr.subject.lower().startswith("def")]
+        att = [tr for tr in facts.tracks if tr.subject.lower().startswith(("att", "atk"))
+               and tr.x and isfinite(tr.x[-1])]
+        deff = [tr for tr in facts.tracks if tr.subject.lower().startswith("def")
+                and tr.x and isfinite(tr.x[-1])]
         if not att or not deff:
             out.append(Verdict(code="offside_unavailable", level="info", subject="全场",
                                message="缺进攻方或防守方轨迹，无法判定越位。",
@@ -315,31 +325,29 @@ class FootballRuleEngine(RuleEngine):
                                    evidence={"x": round(ax, 3), "offside_line_x": round(line, 3),
                                              "in_opponent_half": bool(in_half)}))
 
-        # 出界 / 进球（需要球轨迹）
-        ball = next((tr for tr in facts.tracks if "ball" in tr.subject.lower()), None)
-        if ball is not None and ball.x:
-            pitch = (0.0, float(self.params["pitch_x1"]), 0.0, float(self.params["pitch_y1"]))
-            goal_x = float(self.params["goal_x"])
-            py0, py1 = float(self.params["post_y0"]), float(self.params["post_y1"])
-            # 进球优先：球越过球门线且在两门柱之间
-            scored = any(float(x) >= goal_x and py0 <= float(y) <= py1
-                         for x, y in zip(ball.x, ball.y))
-            if scored:
-                out.append(Verdict(code="goal", level="alert", subject="球",
-                                   message="进球！球越过球门线且在两门柱之间。",
-                                   evidence={"goal_x": goal_x, "post_y": [py0, py1],
-                                             "note": "2D 俯视不含高度，横梁争议需复核"}))
-            else:
-                bx, by = float(ball.x[-1]), float(ball.y[-1])
-                inside, margin = court_in_out(bx, by, pitch)
-                if not inside:
-                    out.append(Verdict(code="out_of_bounds", level="warning", subject="球",
-                                       message=f"出界：球 ({bx:.2f}, {by:.2f}) 超出场地 {margin:.2f} m。",
-                                       evidence={"x": bx, "y": by, "out_by_m": round(margin, 3)}))
-                else:
-                    out.append(Verdict(code="out_of_bounds", level="info", subject="球",
-                                       message="球在界内。", evidence={"x": bx, "y": by}))
         return out
+
+    def _evaluate_ball(self, ball: Track) -> list[Verdict]:
+        """进球优先于出界，只依赖球的二维轨迹。"""
+        goal_x = float(self.params["goal_x"])
+        py0, py1 = float(self.params["post_y0"]), float(self.params["post_y1"])
+        if any(isfinite(x) and x >= goal_x and py0 <= y <= py1 for x, y in zip(ball.x, ball.y)):
+            return [Verdict(code="goal", level="alert", subject="球",
+                            message="进球！球越过球门线且在两门柱之间。",
+                            evidence={"goal_x": goal_x, "post_y": [py0, py1],
+                                      "note": "2D 俯视不含高度，横梁争议需复核"})]
+
+        bx, by = ball.x[-1], ball.y[-1]
+        if not (isfinite(bx) and isfinite(by)):
+            return []
+        pitch = (0.0, float(self.params["pitch_x1"]), 0.0, float(self.params["pitch_y1"]))
+        inside, margin = court_in_out(bx, by, pitch)
+        if not inside:
+            return [Verdict(code="out_of_bounds", level="warning", subject="球",
+                            message=f"出界：球 ({bx:.2f}, {by:.2f}) 超出场地 {margin:.2f} m。",
+                            evidence={"x": bx, "y": by, "out_by_m": round(margin, 3)})]
+        return [Verdict(code="out_of_bounds", level="info", subject="球",
+                        message="球在界内。", evidence={"x": bx, "y": by})]
 
 
 # --------------------------------------------------------------------------- #
@@ -616,6 +624,22 @@ def _self_check() -> int:
         Track("ball", x=[50.0], y=[75.0])]))
     if not any(v.code == "out_of_bounds" and v.level == "warning" for v in fout):
         fails.append("football 出界判定异常")
+    # 越位缺少球员数据时，球的进球 / 界内外判定仍独立进行。
+    for players, ball, expected in [
+        ([], Track("ball", x=[104, 106], y=[34, 34]), ("goal", "alert")),
+        ([Track("att:A1", x=[93])], Track("ball", x=[50], y=[75]), ("out_of_bounds", "warning")),
+        ([Track("def:D1", x=[90])], Track("ball", x=[50], y=[30]), ("out_of_bounds", "info")),
+        ([Track("att:A1"), Track("def:D1", x=[90])], Track("ball", x=[106], y=[34]), ("goal", "alert")),
+    ]:
+        results = get_engine("football").evaluate(KinematicsFacts(tracks=players + [ball]))
+        if [(v.code, v.level) for v in results] != [("offside_unavailable", "info"), expected]:
+            fails.append(f"football 缺少球员轨迹时应保留 {expected}：{results}")
+        if any(v.authority != "advisory" for v in results):
+            fails.append("football 仅有球轨迹时仍须只给出辅助判定")
+    for ball in (Track("ball"), Track("ball", x=[106]), Track("ball", x=[106, 106], y=[34])):
+        results = get_engine("football").evaluate(KinematicsFacts(tracks=[ball]))
+        if [v.code for v in results] != ["offside_unavailable"]:
+            fails.append("football 球的 x/y 样本不完整时不得推断进球或界内外")
     # 篮球进球：球轨迹穿过篮筐中心（25.0, 7.5）
     bgoal = get_engine("basketball", hoop_x=25.0, hoop_y=7.5).evaluate(KinematicsFacts(tracks=[
         Track("ball", t=[0.0, 1.0, 2.0], x=[20.0, 25.0, 26.0], y=[7.0, 7.5, 8.0])]))
