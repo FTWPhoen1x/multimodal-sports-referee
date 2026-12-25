@@ -764,6 +764,8 @@ def analyze(video: Path, args) -> dict:
         elif args.track_source == "background":
             raise RuntimeError("背景里没找到跑道，改用 --track-source athletes")
     if path is None:
+        if not any(raw_frames):
+            raise SystemExit("没跟踪到任何选手")
         allpts = np.array([(c.cx, c.cy) for fr in raw_frames for c in fr], dtype=np.float64)
         ell, rms = fit_ellipse(allpts)
         path = TrackPath(ell, args.distance_per_lap)
@@ -1207,6 +1209,7 @@ def cmd_field(args) -> int:
     if not args.video:
         raise SystemExit("field 需要 --video")
     video = Path(args.video)
+    probe_verdict = "skipped" if args.skip_probe else "ok"
     if not args.skip_probe:
         # 体检只针对真正要分析的那一段；不限定时才铺满整段视频
         span = None
@@ -1217,14 +1220,26 @@ def cmd_field(args) -> int:
             span = (lo, hi)
         gate = probe_material(video, args, span)
         if gate["verdict"] != "ok":
-            print("# 警告：素材体检未通过，下面的结果不可采信", flush=True)
+            print("# 拦截：素材体检未通过，不进入视觉分析和成绩输出", flush=True)
             for r in gate["reasons"]:
                 print(f"#   - {r}", flush=True)
-            print("# 用 probe 子命令看完整报告；确实要跑请加 --skip-probe", flush=True)
+            print("# 用 probe 子命令看完整报告；仅在明确接受不可信结果时可加 --skip-probe",
+                  flush=True)
+            emit_json({"status": "probe_failed", "command": "field",
+                       "probe_verdict": gate["verdict"],
+                       "probe_reasons": gate["reasons"],
+                       "probe_thresholds": gate["thresholds"],
+                       "exit_code": 2})
+            return 2
+    else:
+        print("# 警告：已显式跳过素材体检；本次结果不可作为可信比赛成绩或演示证据。",
+              flush=True)
     res = analyze(video, args)
     athletes = [a for a in res["athletes"] if len(a.s) >= 3]
     if not athletes:
         print("没跟踪到任何选手", file=sys.stderr)
+        emit_json({"status": "no_athletes", "command": "field",
+                   "probe_verdict": probe_verdict, "reason": "no_valid_tracks"})
         return 1
 
     # 退化检测：检测器饱和时，后面算出来的速度、圈数、排名全是在噪点上做算术。
@@ -1241,6 +1256,7 @@ def cmd_field(args) -> int:
                f"# 速度、圈数、排名均不可用，不生成计时塔。")
         print(msg, file=sys.stderr)
         emit_json({"status": "detector_saturated", "command": "field",
+                   "probe_verdict": probe_verdict,
                    "detects_per_frame_mean": round(dens, 1),
                    "tracks_built": len(res["athletes"]),
                    "athletes_expected": int(expect),
@@ -1295,7 +1311,8 @@ def cmd_field(args) -> int:
                         "laps": a.laps,
                         "best_lap_s": round(min(a.lap_times), 3) if a.lap_times else None,
                         "samples": len(a.t)})
-    emit_json({"status": "ok", "command": "field", "fps": res["fps"],
+    emit_json({"status": "ok", "command": "field", "probe_verdict": probe_verdict,
+               "fps": res["fps"],
                "frames": res["frames"], "work_scale": round(res["scale"], 4),
                "ellipse": [round(res["ellipse"].cx, 1), round(res["ellipse"].cy, 1),
                            round(res["ellipse"].a, 1), round(res["ellipse"].b, 1),
@@ -1356,7 +1373,7 @@ def build_parser() -> argparse.ArgumentParser:
                         help="起终点线所在弧长（米）；默认取第一帧领跑者位置")
         sp.add_argument("--names", default=None, help="按起始顺序给出的代号，逗号分隔")
         sp.add_argument("--skip-probe", action="store_true",
-                        help="跳过开跑前的素材体检（镜头稳定性/前景占比）")
+                        help="跳过开跑前的素材体检；仅在明确接受不可信结果时使用，JSON 标记 skipped")
         sp.add_argument("--probe-width", type=int, default=480, help="体检用的缩放宽度")
         sp.add_argument("--probe-windows", type=int, default=16,
                         help="把采样窗口铺满整段录像；0 则只看 --start-sec 附近")
