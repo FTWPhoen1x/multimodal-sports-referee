@@ -605,6 +605,7 @@ def build_report(rows: list[Row], notes: list[str], simulated: bool, total_laps:
     lines.append("## 二、关键判罚提醒")
     lines.append("")
     warns = [r for r in rows if r.tl_state == "warn"]
+    unchecked = [r.runner_id for r in rows if r.tl_state == "na"]
     if warns:
         for r in warns:
             thr = (f"（阈值 `--inner-limit-m {inner_limit_m:.2f}` m）"
@@ -613,10 +614,14 @@ def build_report(rows: list[Row], notes: list[str], simulated: bool, total_laps:
                 f"- **赛道限制预警**：**{r.runner_id}** 越界 {r.tl_frames}/{r.tl_total} 帧，"
                 f"最大向内 {r.tl_max_in_m:.2f} m{thr}。该预警基于视觉轨迹推算，"
                 "需裁判最终确认；本系统不因预警改动任何成绩、名次或圈数。")
-    elif any(r.tl_state == "ok" for r in rows):
+    elif rows and not unchecked:
         lines.append("- 赛道限制：本次未发现内道切线预警（全员 `OK`）。")
+    elif len(unchecked) < len(rows):
+        lines.append("- 赛道限制：已判定的选手中未发现内道切线预警。")
     else:
-        lines.append("- 赛道限制：未判定（无视觉轨迹或未给 `--inner-limit-m`）。")
+        lines.append("- 赛道限制：未判定（无可用横向偏移样本或未给 `--inner-limit-m`）。")
+    if 0 < len(unchecked) < len(rows):
+        lines.append(f"- 赛道限制未判定：{'、'.join(unchecked)}（无可用横向偏移样本）。")
 
     mismatch = sorted({n.split(":", 1)[1].split("_")[0]
                        for n in notes if n.startswith("lap_mismatch:")})
@@ -637,9 +642,12 @@ def build_report(rows: list[Row], notes: list[str], simulated: bool, total_laps:
     if multi:
         lines.append(f"- 多场次：硬件文件含多个场次，本表取最后一场"
                      f"（{multi[-1].split('_', 3)[-1]}）。")
-    lines.append("- 身份映射：" + ("已显式指定（`--map`），其来源应来自赛前编号核对表。"
-                                if not id_inferred else
-                                "**为推断值**（按编号数字对应，未经核对；要出可信的表请用 `--map`）。"))
+    if not has_vision:
+        lines.append("- 身份映射：未提供视觉数据，无需映射。")
+    elif id_inferred:
+        lines.append("- 身份映射：**为推断值**（按编号数字对应，未经核对；要出可信的表请用 `--map`）。")
+    else:
+        lines.append("- 身份映射：已显式指定（`--map`），其来源应来自赛前编号核对表。")
 
     # 三、数据健康度声明
     lines.append("")
@@ -919,11 +927,26 @@ def self_test() -> int:
     # 29. 无越界/无阈值时报告应如实说明；推断映射必须在报告中留痕
     idx_ok = build_hw_index([hw("F01", 1, 60000), hw("F01", 2, 120000)])[0]
     r_ok, n_ok = fuse(idx_ok, {}, {}, 2, None)
-    rep_ok = build_report(r_ok, n_ok, True, 2, True, False, None, "S1")
+    inferred_rows, inferred_notes = fuse(idx_ok, v_tl, {"F01": 1}, 2, None)
+    rep_ok = build_report(inferred_rows, inferred_notes, True, 2, True, True, None, "S1")
     if "推断" not in rep_ok:
         fails.append("推断映射未在裁判报告中留痕")
     if "未判定" not in rep_ok:
         fails.append("未给阈值时裁判报告未说明赛道限制不可判定")
+    hw_report = build_report(r_ok, n_ok, True, 2, False, False, None, "S1")
+    if "已显式指定" in hw_report or "未提供视觉数据" not in hw_report:
+        fails.append("纯手环报告不得声称已显式指定视觉映射")
+    all_ok, ok_notes = fuse(idx_ok, v_tl, {"F01": 2}, 2, None, 4.9)
+    if "全员 `OK`" not in build_report(all_ok, ok_notes, True, 2, False, True, 4.9, "S1"):
+        fails.append("全员均有样本且无预警时应保留全员 OK 提示")
+    for offset in (0.0, -5.2):
+        partial = {1: VisionAthlete(1, speed=[6.0], off=[offset])}
+        checked, alerts = fuse(idx_tl, partial, {"D01": 1}, 2, None, inner_limit_m=4.9)
+        partial_report = build_report(checked, alerts, True, 2, False, True, 4.9, "S1")
+        if "全员 `OK`" in partial_report or "未判定：D02" not in partial_report:
+            fails.append("部分选手缺少偏移样本时应列出未判定者")
+        if ("赛道限制预警" in partial_report) != (offset < -4.9):
+            fails.append("缺少其他选手的数据不应影响已有预警")
 
     # 30. --print-report 终端框：报告原文完整出现在框内，且提示已保存
     blk = format_report_block(rep)
